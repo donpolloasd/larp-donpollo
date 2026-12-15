@@ -6,7 +6,21 @@
 
 > ⚠️ **Proyecto no oficial.** No está afiliado a Rockstar Games, Take-Two Interactive, Microsoft ni a ningún desarrollador o distribuidor, y nadie de ellos lo respalda.
 >
-> ⚠️ **Este repositorio no contiene archivos del juego.** No hay ejecutables, archivos `.rpf`, texturas, audio, partidas guardadas ni arte oficial. Tenés que usar tus propios archivos, obtenidos de forma legal. Tampoco se distribuyen claves ni nada que sirva para saltear protecciones.
+> ⚠️ **Este repositorio no contiene archivos del juego.** No hay ejecutables del juego, archivos `.rpf`, texturas, audio ni partidas guardadas. Tenés que usar tus propios archivos, obtenidos de forma legal. Las únicas imágenes son los fondos del launcher (`launcher-donpollo/fondos/`): arte promocional oficial © Rockstar Games, incluido como fondos de pantalla. Tampoco se distribuyen claves ni nada que sirva para saltear protecciones.
+
+> 💻 **Hecho para PCs de gama media**: procesadores de 6 núcleos y placas de video de 8 GB (por ejemplo Ryzen 5 + RX 7600 / RTX 3060). En PCs de gama alta también anda, pero todo viene ajustado para que una placa de 8 GB no se quede sin memoria de video.
+
+---
+
+## Inicio rápido
+
+1. **[⬇ Bajá la última versión](https://github.com/donpolloasd/larp-donpollo/releases/latest)** (`Larp-Donpollo-x.y.z.zip`).
+2. **Descomprimila** en una carpeta nueva y vacía. Mejor en un SSD: en un disco rígido lento el mundo carga con texturas faltantes.
+3. **Abrí `Larp-Donpollo.cmd`.**
+4. En la página de configuración, **elegí la carpeta del juego** (la que tiene `game_scarlett_master.exe`).
+5. Tocá **Jugar**. La primera vez compila los shaders de tu placa (10 a 30 minutos, no está colgado). Las siguientes veces arranca en segundos.
+
+En el juego: **F9** muestra FPS y memoria, **F10** abre los ajustes gráficos. ¿Actualizás? Descomprimí el zip nuevo en otra carpeta y copiá tu carpeta `data\` vieja (partidas y ajustes).
 
 ---
 

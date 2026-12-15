@@ -12,7 +12,7 @@ A launcher for Larp-Donpollo, written in WPF and PowerShell. Its interface is in
 
 ## Backgrounds
 
-The `fondos/` folder is empty on purpose: this repository ships no official game artwork. Put your own `.jpg` or `.png` images there and the launcher's home page cycles through them.
+The `fondos/` folder comes with 98 backgrounds (official promotional artwork © Rockstar Games). The launcher's home page cycles through every `.jpg` or `.png` in it, so you can add or remove your own.
 
 ---
 
@@ -28,4 +28,4 @@ Launcher en español para Larp-Donpollo, hecho en WPF y PowerShell. Tiene págin
 
 ### Fondos
 
-La carpeta `fondos/` viene vacía a propósito: este repositorio no incluye arte oficial del juego. Poné tus propias imágenes `.jpg` o `.png` ahí y el inicio del launcher las va alternando.
+La carpeta `fondos/` trae 98 fondos (arte promocional oficial © Rockstar Games). El inicio del launcher alterna todas las imágenes `.jpg` o `.png` que haya ahí, así que podés agregar o sacar las tuyas.

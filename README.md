@@ -6,7 +6,21 @@
 
 > ⚠️ **Unofficial project.** It is not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Microsoft or any game developer or publisher.
 >
-> ⚠️ **This repository contains no game files.** It has no executables, `.rpf` archives, textures, audio, saves or official artwork. You must supply your own legally obtained files. It does not ship keys or anything that bypasses protections.
+> ⚠️ **This repository contains no game files.** It has no game executables, `.rpf` archives, textures, audio or saves. You must supply your own legally obtained files. The only images are the launcher's backgrounds (`launcher-donpollo/fondos/`): official promotional artwork © Rockstar Games, included as wallpapers. It does not ship keys or anything that bypasses protections.
+
+> 💻 **Made for medium-end PCs**: 6-core CPUs and 8 GB graphics cards (e.g. Ryzen 5 + RX 7600 / RTX 3060 class). High-end PCs work too, but every default here is tuned so an 8 GB card does not run out of video memory.
+
+---
+
+## Quick start
+
+1. **[⬇ Download the latest release](https://github.com/donpolloasd/larp-donpollo/releases/latest)** (`Larp-Donpollo-x.y.z.zip`).
+2. **Unpack** it into a new, empty folder. An SSD is strongly recommended: on a slow hard drive the world loads with missing textures.
+3. **Open `Larp-Donpollo.cmd`.**
+4. On the settings page, **pick the game's folder** (the one with `game_scarlett_master.exe`).
+5. Press **Play**. The first start builds the shaders for your card once (10–30 minutes, nothing is frozen). Later starts take seconds.
+
+In game: **F9** shows frame rate and memory, **F10** opens the graphics settings. Updating? Unpack the new zip into a new folder and copy your old `data\` folder over (saves and settings).
 
 ---
 
