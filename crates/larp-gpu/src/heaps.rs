@@ -187,6 +187,11 @@ struct Pool {
     heaps: Vec<Option<Heap>>,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
+    /// Out of memory at the last creation: no heap of this kind is tried
+    /// again before this time (`crate::host::now_ms`; 0: none). After
+    /// larpcity/larp#4620: a transient out-of-memory no longer turns heaps
+    /// of the kind off for the rest of the run.
+    cooling_until: u64,
     /// The free bytes of its heaps, and the least they were since the last
     /// [`line`]: what stayed free all that while.
     free: u64,
@@ -202,7 +207,10 @@ impl Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const { Pool { heaps: Vec::new(), refused: false, free: 0, low: 0 } }; KINDS]);
+/// How long heaps of a kind wait after an out-of-memory creation (larpcity/larp#4620).
+const HEAP_RETRY_MS: u64 = 1_000;
+
+static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const { Pool { heaps: Vec::new(), refused: false, cooling_until: 0, free: 0, low: 0 } }; KINDS]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -263,7 +271,7 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
             pool.less_free(len);
             return Some((heap, i, at, data));
         }
-        if pool.refused {
+        if pool.refused || (pool.cooling_until != 0 && crate::host::now_ms() < pool.cooling_until) {
             return None;
         }
     }
@@ -288,12 +296,23 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Heap); unsafe { device.CreateHeap(&desc, &mut heap) } };
-    let Some(heap) = made.ok().and(heap) else {
+    let Some(heap) = made.as_ref().ok().and(heap) else {
+        let error = made.err().map(|e| e.code());
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        if !pool.refused {
+        if error == Some(windows::core::HRESULT(crate::object::E_OUTOFMEMORY)) && !pool.refused {
+            // larpcity/larp#4620: out of memory is often brief near the card's
+            // budget; wait a second, then try one heap again.
+            if pool.cooling_until == 0 {
+                tracing::warn!(
+                    kind = kind as usize,
+                    "out of memory making a heap for placed buffers: heaps of this kind paused for 1 s, then tried again"
+                );
+            }
+            pool.cooling_until = crate::host::now_ms() + HEAP_RETRY_MS;
+        } else if !pool.refused {
             pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+            tracing::warn!(kind = kind as usize, ?error, "no heap for placed buffers: buffers of this kind are committed from now on");
         }
         return None;
     };
@@ -327,6 +346,10 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
     let made = Heap { heap: heap.clone(), span, free, free_bytes: size - len, size, empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
+    if pool.cooling_until != 0 {
+        pool.cooling_until = 0;
+        tracing::info!(kind = kind as usize, "heaps for placed buffers are made again");
+    }
     pool.free += size - len;
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {

@@ -587,12 +587,65 @@ function Get-Diagnostico {
     $r
 }
 
+# ---- Presets por memoria de video (8 / 12 / 16 GB) ----
+$PresetFile = Join-Path $Root 'preset.txt'
+function Get-VramGB {
+    # El registro guarda la memoria real (qwMemorySize); WMI se corta en 4 GB.
+    $max = 0
+    $base = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    Get-ChildItem $base -ErrorAction SilentlyContinue | ForEach-Object {
+        $v = (Get-ItemProperty $_.PSPath -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize'
+        if ($v -and [double]$v -gt $max) { $max = [double]$v }
+    }
+    if ($max -le 0) {
+        Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { if ([double]$_.AdapterRAM -gt $max) { $max = [double]$_.AdapterRAM } }
+    }
+    [math]::Round($max / 1GB)
+}
+function Get-RamGB { [math]::Round(((Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).TotalPhysicalMemory) / 1GB) }
+# Con 16 GB de RAM o menos: Series S y menos memoria de streaming, sin importar la placa.
+function Test-PocaRam { (Get-RamGB) -le 20 }
+function Get-PresetKey([int]$tier) { if (Test-PocaRam) { "${tier}r" } else { "$tier" } }
+function Get-PresetTier([double]$gb) { if ($gb -ge 15) { 16 } elseif ($gb -ge 11) { 12 } else { 8 } }
+function Get-PresetChoice { if (Test-Path $PresetFile) { ((Get-Content $PresetFile -Raw) -split ':')[0].Trim() } else { 'auto' } }
+function Set-Preset([int]$tier, [string]$choice) {
+    $p = switch ($tier) {
+        16 { @{ cons = 'x'; tex = 'full'; gi = 'high'; refl = 'high'; up = 'quality'; budget = '5000'; crowd = '1.0' } }
+        12 { @{ cons = 'x'; tex = 'full'; gi = 'medium'; refl = 'medium'; up = 'balanced'; budget = '4000'; crowd = '1.0' } }
+        default { @{ cons = 's'; tex = '1 level down'; gi = 'low'; refl = 'low'; up = 'performance'; budget = '3000'; crowd = '0.7' } }
+    }
+    if (Test-PocaRam) { $p.cons = 's'; $p.crowd = '0.7'; if ([int]$p.budget -gt 2000) { $p.budget = '2000' } }
+    Set-Content -Path $ConsoleFile -Value $p.cons -NoNewline
+    Set-IniValue $SetIni 'texture_detail' $p.tex 'picture'
+    Set-IniValue $SetIni 'global_illumination_quality' $p.gi 'picture'
+    Set-IniValue $SetIni 'reflection_quality' $p.refl 'picture'
+    Set-IniValue $SetIni 'upscaler' 'fsr' 'picture'
+    Set-IniValue $SetIni 'upscaler_mode' $p.up 'picture'
+    Set-IniValue $SetIni 'frame_generator' 'fsr' 'picture'
+    Set-IniValue $SetIni 'frame_generation' '2x' 'picture'
+    Set-IniValue $OptIni 'frame_rate' '30'
+    Set-IniValue $OptIni 'stream_budget' $p.budget
+    Set-IniValue $OptIni 'crowd_density' $p.crowd
+    Set-IniValue $OptIni 'traffic_density' $p.crowd
+    Set-Content -Path $PresetFile -Value "${choice}:$(Get-PresetKey $tier)" -NoNewline
+}
+# Antes de jugar: en automático, aplica el preset de la placa si todavía no se aplicó para esa memoria.
+function Use-AutoPreset {
+    if ((Get-PresetChoice) -ne 'auto') { return }
+    $tier = Get-PresetTier (Get-VramGB)
+    $hecho = if (Test-Path $PresetFile) { ((Get-Content $PresetFile -Raw) -split ':')[1] } else { '' }
+    if ((Get-PresetKey $tier) -ne "$hecho".Trim()) { Set-Preset $tier 'auto' }
+}
+
 function Show-Page([string]$name) {
     $ui.Filas.Children.Clear(); $script:grupo = $null
     $ui.BuscarFila.Visibility = 'Collapsed'; $ui.Buscar.Text = ''
     switch ($name) {
         'Imagen' {
             $ui.PagTitulo.Text = 'Imagen'; $script:sub = 'Cómo se ve y cuántos cuadros apunta el juego. Se guarda al tocar.'
+            Add-Header 'Preset según tu placa'
+            $vram = Get-VramGB; $auto = Get-PresetTier $vram
+            Add-Row 'Preset' "Tu placa tiene $vram GB de memoria de video: el automático usa el de $auto GB. Cambia consola, calidad, escalado y memoria de texturas.$(if (Test-PocaRam) { " Tenés $(Get-RamGB) GB de RAM: se usa Series S y menos streaming; cerrá el navegador y otros programas antes de jugar." })" (New-Choice @(@('auto', "Automático ($auto GB)"), @('8', '8 GB'), @('12', '12 GB'), @('16', '16 GB')) (Get-PresetChoice) { param($v) if ($v -eq 'auto') { Set-Preset (Get-PresetTier (Get-VramGB)) 'auto' } else { Set-Preset ([int]$v) $v }; Update-Estado; Show-Page 'Imagen'; Show-Saved })
             Add-Header 'Fluidez'
             Add-Row 'Cuadros por segundo' 'Con 30 fijos y el frame generation se ven 60 parejos.' (New-Choice @(@('30', '30'), @('40', '40'), @('60', '60'), @('default', 'Del juego')) (Opt 'frame_rate') { param($v) SetOpt 'frame_rate' $v })
             Add-Row 'Frame generation' 'Inventa un cuadro entre cada par: el doble de fluidez.' (New-Choice @(@('off', 'Apagado'), @('2x', '2x')) (Juego 'frame_generation' 'off') { param($v) SetJuego 'frame_generation' $v })
@@ -796,6 +849,43 @@ function Show-Page([string]$name) {
             Add-Row 'Fondos del launcher' 'Poné fotos .jpg o .png acá y se alternan en el inicio.' (& $mk 'Abrir' $Fondos)
             Add-Row 'Registros' 'play.log y play.prev.log de cada partida.' (& $mk 'Abrir' (Join-Path $Root 'logs'))
             Add-Row 'Datos del juego' 'Partidas guardadas y settings.ini.' (& $mk 'Abrir' (Join-Path $Root 'data\7952987A'))
+            # Importar caché de shaders y pipelines de otra carpeta de Larp-Donpollo.
+            $cbtn = New-Object Windows.Controls.Button; $cbtn.Style = $R['Boton']; $cbtn.Content = 'Importar…'
+            $cst = New-Text '' 12 $R['TintaTenue']; $cst.TextWrapping = 'Wrap'; $cst.Margin = '0,6,0,0'
+            $csp = New-Object Windows.Controls.StackPanel; [void]$csp.Children.Add($cbtn); [void]$csp.Children.Add($cst)
+            $cbtn.Add_Click({
+                $d = New-Object System.Windows.Forms.FolderBrowserDialog
+                $d.Description = 'Carpeta de otra instalación de Larp-Donpollo (la que tiene Larp-Donpollo.cmd)'
+                if ($d.ShowDialog() -ne 'OK') { return }
+                $src = $d.SelectedPath
+                if ((Resolve-Path $src).Path.TrimEnd('\') -eq (Resolve-Path $Root).Path.TrimEnd('\')) { $cst.Text = 'Esa es esta misma carpeta.'; $cst.Foreground = $R['Acento']; return }
+                $sc = Join-Path $src 'cache'
+                if (-not ((Test-Path (Join-Path $sc 'shaders')) -or (Test-Path (Join-Path $sc 'pipelines')))) { $cst.Text = 'No encuentro cache\shaders ni cache\pipelines ahí. Elegí la carpeta de otra instalación de Larp-Donpollo.'; $cst.Foreground = $R['Acento']; return }
+                $exeOtra = Join-Path $src 'bin\larp.exe'
+                $vOtra = if (Test-Path $exeOtra) { try { "$(& $exeOtra --version 2>$null)".Trim() } catch { '' } } else { '' }
+                $vEsta = "$($ui.Version.Text)".Trim()
+                if (-not $vOtra -or $vOtra -ne $vEsta) {
+                    $r = [System.Windows.MessageBox]::Show("Esa carpeta es de otra versión de larp:`n`n  Esa: $(if ($vOtra) { $vOtra } else { 'desconocida' })`n  Esta: $vEsta`n`nSi la traducción de shaders cambió entre versiones, casi nada del caché va a servir y larp lo vuelve a armar igual. No rompe nada: larp revisa cada shader antes de usarlo.`n`n¿Copiar igual?", 'Importar caché', 'YesNo', 'Question')
+                    if ($r -ne 'Yes') { $cst.Text = 'No se copió nada.'; $cst.Foreground = $R['TintaTenue']; return }
+                }
+                $cbtn.IsEnabled = $false; $cst.Foreground = $R['TintaSuave']; $cst.Text = 'Copiando el caché… puede tardar unos minutos.'
+                $procs = foreach ($sub in 'shaders', 'pipelines') {
+                    if (Test-Path (Join-Path $sc $sub)) {
+                        Start-Process robocopy -ArgumentList @("`"$(Join-Path $sc $sub)`"", "`"$(Join-Path $Root "cache\$sub")`"", '/E', '/XO', '/R:1', '/W:1', '/NP', '/NFL', '/NDL', '/MT:4') -WindowStyle Hidden -PassThru
+                    }
+                }
+                $t = New-Object Windows.Threading.DispatcherTimer; $t.Interval = [TimeSpan]::FromSeconds(1)
+                $t.Add_Tick({
+                    if (@($procs | Where-Object { -not $_.HasExited }).Count) { return }
+                    $t.Stop(); $cbtn.IsEnabled = $true
+                    $mal = @($procs | Where-Object { $_.ExitCode -ge 8 }).Count
+                    if ($mal) { $cst.Text = 'Algo no se pudo copiar (¿disco lleno o archivos en uso?). Lo que se copió sirve igual.'; $cst.Foreground = $R['Acento'] }
+                    else { $cst.Text = 'Listo. El próximo arranque usa lo que sirva de ese caché.'; $cst.Foreground = $R['TintaSuave']; Show-Saved }
+                }.GetNewClosure())
+                $t.Start()
+            }.GetNewClosure())
+            Add-Header 'Caché'
+            Add-Row 'Importar caché de otra versión' 'Copia los shaders y pipelines ya armados de otra carpeta de Larp-Donpollo, para no esperar la primera carga. Sirve sobre todo entre versiones que no cambian la traducción de shaders.' $csp -Below
             Add-Header 'Acerca de'
             Add-Row 'Versión de larp' $ui.Version.Text (New-Object Windows.Controls.Border)
         }
@@ -914,6 +1004,8 @@ $ui.BtnJugar.Add_Click({
         $ui.PagSub.Text = 'Falta elegir la carpeta del juego para poder jugar.'
         return
     }
+    Use-AutoPreset
+    Update-Estado
     $ui.BtnJugar.Content = 'Arrancando…'
     $ui.BtnJugar.IsEnabled = $false
     Start-Process -FilePath (Join-Path $Root $script:cmd) -WorkingDirectory $Root

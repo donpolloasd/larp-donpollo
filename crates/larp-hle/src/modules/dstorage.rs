@@ -55,6 +55,8 @@ const FACTORY: Guid = Guid::new(
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+/// What a request that panicked fails with (larpcity/larp#4371).
+const WORKER_PANICKED: HRESULT = 0x8000_4005_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
@@ -704,7 +706,23 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        // larpcity/larp#4371: a request that panics fails (E_FAIL) and the
+        // worker lives on, where it used to die with its request unfinished
+        // and the title waiting on it for good.
+        let mut result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute(&job.request, job.into.as_ref())
+        })) {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::error!(
+                    offset = job.request.offset,
+                    source_size = job.request.source_size,
+                    destination_size = job.request.destination_size,
+                    "dstorage: a request panicked; failing it and keeping the worker"
+                );
+                Err(WORKER_PANICKED)
+            }
+        };
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -721,7 +739,11 @@ fn work(scheduler: &'static Scheduler) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
+            let ok = result.is_ok();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| larp_gpu::mips::landed(into, ok))).is_err() {
+                tracing::error!("dstorage: landing a read panicked; failing the request and keeping the worker");
+                result = Err(WORKER_PANICKED);
+            }
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         // Release the file handle before taking the scheduler lock and before
