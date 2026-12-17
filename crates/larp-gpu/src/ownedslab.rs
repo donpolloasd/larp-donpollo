@@ -182,11 +182,20 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
 
 /// A fresh range for an owned copy, or None to commit on its own.
+/// Bytes of copies alive and of slab heaps kept, local then shared, for the
+/// card memory summary (how much of the slabs is dead ranges).
+pub(crate) fn stats() -> [u64; 4] {
+    [COUNTS.live.load(Relaxed), COUNTS.kept.load(Relaxed), SHARED_COUNTS.live.load(Relaxed), SHARED_COUNTS.kept.load(Relaxed)]
+}
+
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    // vodka-rdna v1.4.1-pre.1: on a card under 10 GiB the slack is 16 MiB, and no new slab heap is made
-    // once the card's use is at its target.
+    // vodka-rdna v1.4.1-pre.1: on a card under 10 GiB the slack is 16 MiB.
+    // VODKA v0.7.7 (41441a01, A1): no longer refused once the card's use is at its target. A
+    // refused slab sent each copy to an allocation of its own (256 KiB on AMD for 64 KiB), which
+    // costs more memory than growing even on a tight budget; growth stays bounded by twice the
+    // copies alive and the slack ([`may_grow_with_slack`]).
     let tight = crate::cardmem::tight_budget();
-    let allow_grow = !(tight && crate::cardmem::figures().is_some_and(|f| f.used >= f.target()));
+    let allow_grow = true;
     let slack = if tight { TIGHT_SLACK } else { SLACK };
     SLABS.lock().unwrap_or_else(|e| e.into_inner()).place_with(size, allow_grow, slack, || make(false))
 }

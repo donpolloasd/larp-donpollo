@@ -32,9 +32,9 @@ Larp-Donpollo **brings together the best ideas from several community projects**
 |---|---|
 | [larp-amd](https://github.com/iceboerg00/larp-amd) | The whole base, up to **4.7.4**: seven ray-walking replacement shaders removed (fewer RT hangs), audio decoder on its own threads (no crackling while driving), PlayStation prompts, textures sampled as on the console |
 | [LarpCity / larp](https://github.com/larpcity/larp) | Streaming pressure, freeing replaced alias layouts and empty texture heaps, texture residency, RT build bounds; and, as VIctory Bogdy uses them, #4620 (a brief out-of-memory no longer turns placed heaps off for good), #4371 (a failing disk request no longer kills its worker) and #5409 (batched fill checks) |
-| [VODKA](https://github.com/skuza-oss/vodka) | libdeflate decompression, disk read report, on-demand translator priority (0.7.3) |
-| [vodka-rdna](https://github.com/VGLALALA/vodka-rdna) | VRAM fixes for 8–10 GB cards: streaming pressure past the budget, smaller slabs |
-| MiniXS | NaN and bounds guards in replacement shaders, weather fix, heap alignment |
+| [VODKA](https://github.com/skuza-oss/vodka) | libdeflate decompression, disk read report, on-demand translator priority (0.7.3); barriers around card constant copies (rain counters) and faster backlogged disk reads in HDD mode (0.7.4); copy slabs keep growing on a full card instead of falling back to one allocation per copy (0.7.7) |
+| [vodka-rdna](https://github.com/VGLALALA/vodka-rdna) | VRAM fixes for 8–10 GB cards: streaming pressure past the budget, smaller slabs; wave32 lane numbering on 64-lane AMD waves (#141, from larpcity#2257); small copies packed four to a heap on AMD and a RAM saver for PCs with 24 GB or less (#233, from the jaxe fork) |
+| MiniXS | NaN and bounds guards in replacement shaders, weather fix, heap alignment; cube maps read as cube arrays, so reflections use the right cube (v2.1.2) |
 | [VIctory Bogdy](https://github.com/ByBogdy/victory-bogdy) | Not larp-based, so no code was copied; its V2.1–V2.3 notes pointed to the larp fixes above |
 | [Port Gellhorn](https://github.com/luannzin/port-gellhorn) | Streaming memory at about a third of the card's budget, used by the VRAM presets |
 
@@ -44,7 +44,7 @@ Larp-Donpollo **brings together the best ideas from several community projects**
 - **Streaming pressure climbs to the top when the card is past its budget** and drops again on its own once there is room.
 - **Disk read-ahead** along the last route and by chunks (`LARP_READAHEAD`, `LARP_READAHEAD_GB`).
 - **Null-read guard** in the script VM (`LARP_SCRIPT_NULL_GUARD`).
-- **Larp-Donpollo Launcher:** a launcher of our own, in Spanish, in [`launcher-donpollo/`](launcher-donpollo/).
+- **Larp-Donpollo Launcher:** a launcher of our own, in Spanish, in [`launcher-donpollo/`](launcher-donpollo/). Since 1.2 it plays the Rockstar intro (it used to be skipped, leaving a black screen) and turns on HDD mode by itself when the game's folder is on a hard drive.
 - **VRAM presets in the launcher: 8, 12 and 16 GB.** On *Automatic* (the default) the launcher reads your card's memory before you play and picks the matching one. A preset sets the console (S or X), texture detail, global illumination, reflections, FSR mode and streaming memory. Ray tracing and frame generation stay on. Cards with more than 8 GB are not held to the 8 GB limits: the copy cap and the tighter placement apply only under 10 GB.
 - **System RAM is checked too.** With 16 GB of RAM (or less) every preset uses Series S, 2000 MB of streaming memory and fewer people, whatever the card, and the launcher reminds you to close the browser. **16 GB of RAM is the minimum, 32 GB is recommended** (the game takes about 20 GB on Series S on the test PC). With 16 GB, keep the page file on an SSD. The 16 GB path is untested on a real 16 GB PC: reports are welcome.
 
@@ -121,4 +121,4 @@ The original larp-amd README is in [`docs/README-larp-amd.md`](docs/README-larp-
 - The larp code (everything except `launcher-donpollo/`) is **GPL-3.0-or-later**, like the original larp-amd. See [`LICENSE`](LICENSE).
 - The launcher in `launcher-donpollo/` is **MIT**, except `bin/launch.ps1`, which comes from larp-amd and stays GPL-3.0. See [`launcher-donpollo/LICENSE`](launcher-donpollo/LICENSE).
 
-Credit goes to all the authors of larp, larp-amd, LarpCity, VODKA, vodka-rdna, MiniXS, VIctory Bogdy and Port Gellhorn: their work is the base of this project.
+Credit goes to all the authors of larp, larp-amd, LarpCity, VODKA, vodka-rdna, MiniXS, VIctory Bogdy, Port Gellhorn and jaxe: their work is the base of this project.

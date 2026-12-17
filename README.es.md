@@ -32,9 +32,9 @@ Larp-Donpollo **junta las mejores ideas de varios proyectos de la comunidad** en
 |---|---|
 | [larp-amd](https://github.com/iceboerg00/larp-amd) | Base completa, hasta la **4.7.4**: sin los siete shaders de reemplazo de trazado de rayos (menos cuelgues), audio en hilos propios (sin chasquidos al manejar), íconos de PlayStation, texturas como en la consola |
 | [LarpCity / larp](https://github.com/larpcity/larp) | Presión de streaming, liberación de alias y bloques de texturas vacíos, residencia de texturas, límites de RT; y, como los usa VIctory Bogdy, #4620 (una falta de memoria momentánea ya no apaga los heaps para siempre), #4371 (un pedido de disco que falla ya no mata a su hilo) y #5409 (chequeos de relleno en lote) |
-| [VODKA](https://github.com/skuza-oss/vodka) | Descompresión libdeflate, informe de lecturas de disco, prioridad de traducción "a demanda" (0.7.3) |
-| [vodka-rdna](https://github.com/VGLALALA/vodka-rdna) | Arreglos de VRAM para placas de 8–10 GB: presión al pasarse del presupuesto, slabs más chicos |
-| MiniXS | Protecciones NaN/bounds en shaders de reemplazo, arreglo del clima, alineación de heaps |
+| [VODKA](https://github.com/skuza-oss/vodka) | Descompresión libdeflate, informe de lecturas de disco, prioridad de traducción "a demanda" (0.7.3); barreras alrededor de las copias de constantes (contadores de la lluvia) y lecturas de disco atrasadas más rápidas en modo HDD (0.7.4); los bloques de copias siguen creciendo con la placa llena en vez de hacer cada copia aparte (0.7.7) |
+| [vodka-rdna](https://github.com/VGLALALA/vodka-rdna) | Arreglos de VRAM para placas de 8–10 GB: presión al pasarse del presupuesto, slabs más chicos; numeración de hilos wave32 en las ondas de 64 de AMD (#141, de larpcity#2257); copias chicas empaquetadas de a cuatro por bloque en AMD y ahorro de RAM para PCs de 24 GB o menos (#233, del fork de jaxe) |
+| MiniXS | Protecciones NaN/bounds en shaders de reemplazo, arreglo del clima, alineación de heaps; cubemaps leídos como arrays de cubos, para que los reflejos usen el cubo correcto (v2.1.2) |
 | [VIctory Bogdy](https://github.com/ByBogdy/victory-bogdy) | No está basado en larp, así que no se copió código; sus notas de V2.1–V2.3 señalaron los arreglos de larp de arriba |
 | [Port Gellhorn](https://github.com/luannzin/port-gellhorn) | Memoria de streaming en cerca de un tercio del presupuesto de la placa, usada por los presets de VRAM |
 
@@ -44,7 +44,7 @@ Larp-Donpollo **junta las mejores ideas de varios proyectos de la comunidad** en
 - **Si la placa se pasa del presupuesto, la presión de streaming sube hasta el máximo** y vuelve a bajar sola cuando hay lugar.
 - **Lectura anticipada de disco** por ruta y por bloques (`LARP_READAHEAD`, `LARP_READAHEAD_GB`).
 - **Protección de lecturas nulas** en la máquina de scripts (`LARP_SCRIPT_NULL_GUARD`).
-- **Larp-Donpollo Launcher:** un launcher propio en español, en la carpeta [`launcher-donpollo/`](launcher-donpollo/).
+- **Larp-Donpollo Launcher:** un launcher propio en español, en la carpeta [`launcher-donpollo/`](launcher-donpollo/). Desde la 1.2 muestra la intro de Rockstar (antes se salteaba y quedaba la pantalla negra) y activa solo el modo HDD cuando la carpeta del juego está en un disco rígido.
 - **Presets de VRAM en el launcher: 8, 12 y 16 GB.** En *Automático* (por defecto) el launcher lee la memoria de tu placa antes de jugar y elige el que corresponde. El preset cambia consola (S o X), detalle de texturas, iluminación global, reflejos, modo de FSR y memoria de streaming. El ray tracing y el frame generation quedan prendidos. Las placas de más de 8 GB no quedan atadas a los límites de 8 GB: el tope de copias y la ubicación más ajustada solo se aplican por debajo de 10 GB.
 - **También se mira la RAM.** Con 16 GB de RAM (o menos) todos los presets usan Series S, 2000 MB de streaming y menos gente, sin importar la placa, y el launcher te recuerda cerrar el navegador. **16 GB de RAM es el mínimo, 32 GB lo recomendado** (el juego ocupa unos 20 GB en Series S en la PC de prueba). Con 16 GB, dejá el archivo de paginación en un SSD. El camino de 16 GB no está probado en una PC real de 16 GB: se agradecen los reportes.
 
@@ -121,4 +121,4 @@ El README original de larp-amd está en [`docs/README-larp-amd.md`](docs/README-
 - El código de larp (todo menos `launcher-donpollo/`) es **GPL-3.0-or-later**, como el larp-amd original. Ver [`LICENSE`](LICENSE).
 - El launcher en `launcher-donpollo/` es **MIT**, salvo `bin/launch.ps1`, que viene de larp-amd y sigue siendo GPL-3.0. Ver [`launcher-donpollo/LICENSE`](launcher-donpollo/LICENSE).
 
-Créditos a todos los autores de larp, larp-amd, LarpCity, VODKA, vodka-rdna, MiniXS, VIctory Bogdy y Port Gellhorn: su trabajo es la base de este proyecto.
+Créditos a todos los autores de larp, larp-amd, LarpCity, VODKA, vodka-rdna, MiniXS, VIctory Bogdy, Port Gellhorn y jaxe: su trabajo es la base de este proyecto.

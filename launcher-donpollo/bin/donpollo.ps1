@@ -606,6 +606,38 @@ function Get-RamGB { [math]::Round(((Get-CimInstance Win32_ComputerSystem -Error
 # Con 16 GB de RAM o menos: Series S y menos memoria de streaming, sin importar la placa.
 function Test-PocaRam { (Get-RamGB) -le 20 }
 function Get-PresetKey([int]$tier) { if (Test-PocaRam) { "${tier}r" } else { "$tier" } }
+# ---- Modo HDD: se activa solo si la carpeta del juego está en un disco rígido ----
+$HddFile = Join-Path $Root 'disco.txt'
+function Test-JuegoEnHdd([string]$dir) {
+    if (-not $dir -or -not (Test-Path $dir)) { return $false }
+    if (Test-Path $HddFile) { $c = (Get-Content $HddFile -Raw).Trim() -split '\|', 2; if ($c.Count -eq 2 -and $c[1] -eq $dir) { return $c[0] -eq 'hdd' } }
+    $tipo = 'ssd'
+    try {
+        $letra = (Resolve-Path $dir).Path.Substring(0, 1)
+        $pd = Get-PhysicalDisk | Where-Object DeviceId -eq "$((Get-Partition -DriveLetter $letra -ErrorAction Stop).DiskNumber)"
+        if ("$($pd.MediaType)" -eq 'HDD') { $tipo = 'hdd' }
+        elseif ("$($pd.MediaType)" -ne 'SSD') {
+            # Windows no sabe (cajas USB): 32 lecturas chicas al azar sobre un archivo grande del juego.
+            $f = Get-ChildItem $dir -Filter *.rpf -Recurse -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
+            if ($f -and $f.Length -gt 64MB) {
+                $fs = [IO.FileStream]::new($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite, 4096, [IO.FileOptions]0x20000000)
+                $buf = New-Object byte[] 4096; $rnd = New-Object Random; $sw = [Diagnostics.Stopwatch]::StartNew()
+                for ($i = 0; $i -lt 32; $i++) { $fs.Position = [int64]($rnd.NextDouble() * ($f.Length - 8192)) -band -4096; [void]$fs.Read($buf, 0, 4096) }
+                $fs.Close(); if ($sw.Elapsed.TotalMilliseconds / 32 -gt 4) { $tipo = 'hdd' }
+            }
+        }
+    } catch { }
+    Set-Content -Path $HddFile -Value "$tipo|$dir" -NoNewline
+    $tipo -eq 'hdd'
+}
+# hdd-modo.txt con "on" u "off" fuerza el modo (para comparar); sin ese archivo, automático.
+function Update-HddMode {
+    $forzado = Join-Path $Root 'hdd-modo.txt'
+    $v = if (Test-Path $forzado) { (Get-Content $forzado -Raw).Trim().ToLowerInvariant() } else { '' }
+    if ($v -notin 'on', 'off') { $v = if (Test-JuegoEnHdd (Get-GameDir)) { 'on' } else { 'off' } }
+    Set-IniValue $OptIni 'hdd_mode' $v
+}
+
 function Get-PresetTier([double]$gb) { if ($gb -ge 15) { 16 } elseif ($gb -ge 11) { 12 } else { 8 } }
 function Get-PresetChoice { if (Test-Path $PresetFile) { ((Get-Content $PresetFile -Raw) -split ':')[0].Trim() } else { 'auto' } }
 function Set-Preset([int]$tier, [string]$choice) {
@@ -994,7 +1026,20 @@ if ($fotos.Count -gt 0) {
 
 $ui.Arrastre.Add_MouseLeftButtonDown({ $win.DragMove() })
 $ui.BtnMin.Add_Click({ $win.WindowState = 'Minimized' })
-$ui.BtnCerrar.Add_Click({ $win.Close() })
+# Cierre suave y parejo (la X y Jugar): se apaga la ventana entera y se achica apenas hacia adentro.
+# Antes se agrandaba el marco por encima de la ventana transparente y se veía cortado y a los saltos.
+$script:cerrando = $false
+function Close-Suave([int]$delay = 0) {
+    if ($script:cerrando) { return }; $script:cerrando = $true
+    $ui.Marco.BeginAnimation($OP, $null); $ui.MarcoEscala.BeginAnimation($SX, $null); $ui.MarcoEscala.BeginAnimation($SY, $null)
+    Start-Anim $win $OP 0 240 $delay
+    Start-Anim $ui.MarcoEscala $SX 0.985 240 $delay; Start-Anim $ui.MarcoEscala $SY 0.985 240 $delay
+    $c = New-Object Windows.Threading.DispatcherTimer
+    $c.Interval = [TimeSpan]::FromMilliseconds($delay + 260)
+    $c.Add_Tick({ $c.Stop(); $win.Close() }.GetNewClosure())
+    $c.Start()
+}
+$ui.BtnCerrar.Add_Click({ Close-Suave })
 $win.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'Escape' -and -not $ui.NavInicio.IsChecked) { $ui.NavInicio.IsChecked = $true } })
 
 $ui.BtnJugar.Add_Click({
@@ -1005,17 +1050,58 @@ $ui.BtnJugar.Add_Click({
         return
     }
     Use-AutoPreset
+    Update-HddMode
     Update-Estado
     $ui.BtnJugar.Content = 'Arrancando…'
     $ui.BtnJugar.IsEnabled = $false
-    Start-Process -FilePath (Join-Path $Root $script:cmd) -WorkingDirectory $Root
-    Start-Anim $ui.Marco $OP 0 700 900
-    Start-Anim $ui.MarcoEscala $SX 1.03 900 900; Start-Anim $ui.MarcoEscala $SY 1.03 900 900
-    $c = New-Object Windows.Threading.DispatcherTimer
-    $c.Interval = [TimeSpan]::FromMilliseconds(1700)
-    $c.Add_Tick({ $c.Stop(); $win.Close() }.GetNewClosure())
-    $c.Start()
+    # -Intro: sin él, launch.ps1 le pasa -skipToIIS al juego y la intro de Rockstar no se ve (pantalla negra).
+    Start-Process -FilePath (Join-Path $Root $script:cmd) -ArgumentList '-Intro' -WorkingDirectory $Root
+    # Deja ver "Arrancando…" un instante y después se apaga igual que con la X.
+    Close-Suave 450
 })
+
+# ---- Aviso de versión nueva: una sola vez por versión. Sí abre la página; No, no se vuelve a preguntar por esa versión. ----
+$VersionFile = Join-Path $PSScriptRoot 'version.txt'
+$AvisoFile = Join-Path $Root 'aviso-version.txt'
+function ConvertTo-Ver([string]$t) { $t = $t.Trim().TrimStart('vV'); try { [version]($t -replace '[^0-9.].*$', '') } catch { $null } }
+$win.Add_ContentRendered({
+    if ($env:DONPOLLO_SIN_AVISO) { return }
+    $actual = if (Test-Path $VersionFile) { ConvertTo-Ver (Get-Content $VersionFile -Raw) } else { $null }
+    if (-not $actual) { return }
+    # La consulta va en otro hilo y arranca 2 s después de abrir: crear ese hilo traba
+    # la ventana un instante y se comía la animación de entrada.
+    $espera = New-Object Windows.Threading.DispatcherTimer; $espera.Interval = [TimeSpan]::FromSeconds(2)
+    $espera.Add_Tick({ $espera.Stop(); & $script:BuscarVersion }.GetNewClosure())
+    $espera.Start()
+}.GetNewClosure())
+$script:BuscarVersion = {
+    $actual = if (Test-Path $VersionFile) { ConvertTo-Ver (Get-Content $VersionFile -Raw) } else { $null }
+    if (-not $actual) { return }
+    $ps = [PowerShell]::Create()
+    [void]$ps.AddScript({
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $wc = New-Object Net.WebClient
+        $wc.Headers.Add('User-Agent', 'Larp-Donpollo-Launcher')
+        $wc.Headers.Add('Accept', 'application/vnd.github+json')
+        $wc.DownloadString('https://api.github.com/repos/donpolloasd/larp-donpollo/releases/latest')
+    })
+    $job = $ps.BeginInvoke()
+    $t = New-Object Windows.Threading.DispatcherTimer; $t.Interval = [TimeSpan]::FromMilliseconds(500)
+    $t.Add_Tick({
+        $script:avisoTicks++
+        if (-not $job.IsCompleted) { if ($script:avisoTicks -gt 30) { $t.Stop(); $ps.Dispose() }; return }
+        $t.Stop()
+        try { $texto = "$($ps.EndInvoke($job))"; $ps.Dispose(); $rel = $texto | ConvertFrom-Json } catch { return }
+        $nueva = ConvertTo-Ver "$($rel.tag_name)"
+        if (-not $nueva -or $nueva -le $actual) { return }
+        $visto = if (Test-Path $AvisoFile) { (Get-Content $AvisoFile -Raw).Trim() } else { '' }
+        if ($visto -eq "$($rel.tag_name)") { return }
+        Set-Content -Path $AvisoFile -Value "$($rel.tag_name)" -NoNewline
+        $r = [System.Windows.MessageBox]::Show($win, "Salió Larp-Donpollo $($rel.tag_name) (tenés $actual).`n`n¿Querés abrir la página para bajarla?`n`nSi decís que no, no te vuelvo a avisar de esta versión.", 'Versión nueva', 'YesNo', 'Information')
+        if ($r -eq 'Yes' -and "$($rel.html_url)" -like 'https://github.com/donpolloasd/larp-donpollo/*') { Start-Process "$($rel.html_url)" }
+    }.GetNewClosure())
+    $t.Start()
+}
 
 if ($env:DONPOLLO_PAGE) { $win.Add_ContentRendered({ $ui[$env:DONPOLLO_PAGE].IsChecked = $true }) }
 [void]$win.ShowDialog()

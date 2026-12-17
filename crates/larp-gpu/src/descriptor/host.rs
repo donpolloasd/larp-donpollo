@@ -2471,6 +2471,17 @@ macro_rules! once {
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
+    // Single cubes become 1-cube arrays, so every `dim = 3` image op lowers as
+    // DXIL `TextureCubeArray` (`larp_shader` `cube_direction`, MiniXS v2.1.2):
+    // the title makes cube arrays too (26 cubes of BC7 among them), whose face
+    // operand adds 8 x the cube. TextureCube's minimum level clamp (word 6)
+    // moves to the array's (word 8), from the first face, one cube.
+    if words[1] == D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32 {
+        words[1] = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32;
+        words[8] = words[6];
+        words[6] = 0;
+        words[7] = 1;
+    }
     // SAFETY: 40 bytes in the host's layout.
     unsafe {
         std::ptr::from_ref(&words)
@@ -3359,6 +3370,13 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
             2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
             // Texture1D and Texture2D arrays.
             3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+            // TextureCubeArray: First2DArrayFace + 6 * NumCubes within the slices.
+            10 => {
+                within(words[at], words[at + 1], mips)
+                    && words[at + 2] < depth
+                    && words[at + 3] > 0
+                    && u64::from(words[at + 3]) * 6 <= u64::from(depth - words[at + 2])
+            }
             _ => true,
         }
     };
@@ -4823,7 +4841,9 @@ mod tests {
             for dimension in 2..=10 {
                 let desc = null_like_desc(&[format, dimension, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
                 assert!(float(desc), "format {format}, dimension {dimension}");
-                assert_eq!(desc.ViewDimension.0 as u32, dimension);
+                // A cube is made a 1-cube array (`srv_desc`).
+                let made = if dimension == 9 { 10 } else { dimension };
+                assert_eq!(desc.ViewDimension.0 as u32, made);
             }
             // No dimension, a buffer, a structure: the 2D null of `null_view`.
             for dimension in [0, 1, 11] {

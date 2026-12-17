@@ -38,6 +38,8 @@ mod hitch;
 mod hostmem;
 mod vramtrace;
 mod poolheap;
+mod copyheaps;
+mod memory_saver;
 mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.

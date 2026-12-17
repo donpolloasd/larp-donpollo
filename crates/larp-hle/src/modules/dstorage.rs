@@ -552,10 +552,31 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    /// Started with a backlog behind it ([`boost_on`]).
+    boost: bool,
 }
 
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
+
+/// Reads waiting at a start from which the worker runs it above normal.
+const BOOST_BACKLOG: usize = 8;
+
+/// `LARP_DSTORAGE_BOOST=1`: a worker that starts a read with a backlog of
+/// [`BOOST_BACKLOG`] or more behind it runs it above normal priority, and
+/// goes back to normal when it finds no work. After VODKA v0.7.4 (24c529af,
+/// the fast-driving starvation fix): on a slow disk the world's reads pile
+/// up while driving and the game threads keep the workers waiting for the
+/// CPU. Off by default; the Larp-Donpollo launcher turns it on only when the
+/// game's folder is on a hard drive.
+fn boost_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = matches!(std::env::var("LARP_DSTORAGE_BOOST").as_deref().map(str::trim), Ok("1" | "on" | "true"));
+        tracing::info!(on, backlog = BOOST_BACKLOG, "dstorage: workers above normal under a backlog (LARP_DSTORAGE_BOOST)");
+        on
+    })
+}
 
 #[cfg(windows)]
 fn total_ram_gib() -> Option<u64> {
@@ -699,12 +720,33 @@ fn work(scheduler: &'static Scheduler) {
         );
     }
     let mut lanes = scheduler.lock();
+    // LARP_DSTORAGE_BOOST: above normal while a backlog is being read.
+    let mut raised = false;
+    let set_raised = |up: bool| {
+        // SAFETY: the pseudo-handle refers to this worker.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                if up {
+                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL
+                } else {
+                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+                },
+            ) != 0
+        }
+    };
     loop {
         let Some(mut job) = lanes.start() else {
+            if raised && set_raised(false) {
+                raised = false;
+            }
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
+        if boost_on() && job.boost != raised && set_raised(job.boost) {
+            raised = job.boost;
+        }
         stats::started(job.queued);
         // larpcity/larp#4371: a request that panics fails (E_FAIL) and the
         // worker lives on, where it used to die with its request unfinished
@@ -836,6 +878,8 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let waiting = self.lanes.values().map(|l| l.reads.len()).sum::<usize>();
+        let lane = self.lanes.get_mut(&id)?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -851,6 +895,7 @@ impl Lanes {
             into,
             staging,
             queued,
+            boost: waiting >= BOOST_BACKLOG,
         })
     }
 

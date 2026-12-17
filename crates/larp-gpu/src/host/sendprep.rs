@@ -35,7 +35,7 @@ fn min_weight() -> u64 {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| {
                 let logical = crate::host::effective_frame_threads();
-                if logical <= 12 { 512 } else { 256 }
+                if logical <= 16 { 512 } else { 256 } // VODKA v0.7.4 (3ab56a90): up to 8C/16T
             })
     })
 }

@@ -472,6 +472,22 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    // How much of the copy slabs is copies alive (the rest: dead ranges a
+    // reuse of freed slots would give back), and the small-copy packing's
+    // counts since the start (placed, heaps, refused, too big).
+    let [slab_live, slab_kept, shared_live, shared_kept] = crate::ownedslab::stats();
+    let [packed, packed_heaps, pack_refused, too_big] = crate::copyheaps::counts();
+    tracing::info!(
+        slab_live_mb = mb(slab_live),
+        slab_kept_mb = mb(slab_kept),
+        shared_slab_live_mb = mb(shared_live),
+        shared_slab_kept_mb = mb(shared_kept),
+        packed,
+        packed_heaps,
+        pack_refused,
+        too_big,
+        "copy slabs"
+    );
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
@@ -633,6 +649,39 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
+/// Whether the small host copies are packed into heaps they share
+/// (`crate::copyheaps`): on an AMD card whose budget is under
+/// [`PACK_UNDER`] ([`packs_on`]), where a committed buffer of 64 KiB
+/// takes 256 KiB. Packing saves memory and nothing else, so other cards make
+/// each copy committed. `LARP_PACK_COPIES=1` or `0` says it for the run,
+/// whatever the card. (From the jaxe fork, GPL-3.0-or-later, by way of
+/// vodka-rdna #233.)
+pub(crate) fn pack_copies() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_CARD.get() {
+        Some(&pack) => pack,
+        None => figures().is_some_and(|f| {
+            *BY_CARD.get_or_init(|| packs_on(crate::host::host().is_some_and(|h| h.is_amd()), f.budget))
+        }),
+    })
+}
+
+/// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
+/// [`PACK_UNDER`].
+fn packs_on(amd: bool, budget: u64) -> bool {
+    amd && budget < PACK_UNDER
+}
+
+/// The budget under which small copies are packed ([`pack_copies`]): cards
+/// up to 16 GB (vodka-rdna #233).
+const PACK_UNDER: u64 = 17 << 30;
+
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
 /// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
 /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
@@ -770,6 +819,14 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn copies_are_packed_on_amd_cards_up_to_16_gb() {
+        assert!(packs_on(true, 8 * GIB));
+        assert!(packs_on(true, 15 * GIB));
+        assert!(!packs_on(true, 24 * GIB));
+        assert!(!packs_on(false, 8 * GIB));
+    }
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
 

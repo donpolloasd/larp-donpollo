@@ -19,7 +19,7 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'max'; leave_out = 'none'; fg_hudless = 'on'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; bindings_only = 'off'; crowd_density = 'default'; traffic_density = 'default'; disk_reads = 'default'; decode_threads = 'default'; even_pacing = 'off'; lower_pool = 'off'; record_threads = 'default'; weather_fix = 'off' }
+$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'max'; leave_out = 'none'; fg_hudless = 'on'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; bindings_only = 'off'; crowd_density = 'default'; traffic_density = 'default'; disk_reads = 'default'; decode_threads = 'default'; even_pacing = 'off'; lower_pool = 'off'; record_threads = 'default'; weather_fix = 'off'; hdd_mode = 'off' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -157,6 +157,9 @@ $env:LARP_CACHE_DIR = Join-Path $here 'cache'
 $env:LARP_DATA_DIR = Join-Path $here 'data'
 # (nuestro) No read ahead on the USB hard disk: its reads took the disk from the game's (2026-12-12). Remove this line on the NVMe.
 $env:LARP_READAHEAD = '0'
+# hdd_mode (the launcher sets it when the game's folder is on a hard drive): disk reads
+# that pile up while driving run above normal (LARP_DSTORAGE_BOOST, after VODKA v0.7.4).
+if ($opt['hdd_mode'] -eq 'on') { $env:LARP_DSTORAGE_BOOST = '1' } else { Remove-Item Env:LARP_DSTORAGE_BOOST -ErrorAction SilentlyContinue }
 # Larp-Donpollo: interruptor de la pagina Mods (mods\.no_mods = 1 apaga la carga de mods).
 $noMods = Join-Path (Split-Path -Parent $PSScriptRoot) 'mods\.no_mods'
 if ((Test-Path $noMods) -and ((Get-Content $noMods -Raw).Trim() -eq '1')) { $env:LARP_NO_MODS = '1' }
