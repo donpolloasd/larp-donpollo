@@ -190,12 +190,12 @@ pub(crate) fn stats() -> [u64; 4] {
 
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     // vodka-rdna v1.4.1-pre.1: on a card under 10 GiB the slack is 16 MiB.
-    // VODKA v0.7.7 (41441a01, A1): no longer refused once the card's use is at its target. A
-    // refused slab sent each copy to an allocation of its own (256 KiB on AMD for 64 KiB), which
-    // costs more memory than growing even on a tight budget; growth stays bounded by twice the
-    // copies alive and the slack ([`may_grow_with_slack`]).
+    // On a tight budget a slab is refused once the card's use is at its target: freed ranges in
+    // a slab are never reused, so growing there kept ~440 MB of dead ranges while playing (VODKA
+    // v0.7.7 A1 removed this gate; reverted on the test PC). A refused copy goes to the packed
+    // copy heaps ([`crate::copyheaps`]), which are freed with their copies.
     let tight = crate::cardmem::tight_budget();
-    let allow_grow = true;
+    let allow_grow = !(tight && crate::cardmem::figures().is_some_and(|f| f.used >= f.target()));
     let slack = if tight { TIGHT_SLACK } else { SLACK };
     SLABS.lock().unwrap_or_else(|e| e.into_inner()).place_with(size, allow_grow, slack, || make(false))
 }

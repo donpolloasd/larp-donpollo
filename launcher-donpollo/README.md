@@ -2,7 +2,7 @@
 
 **English** · [Español](#español)
 
-A launcher for Larp-Donpollo, written in WPF and PowerShell. Its interface is in Spanish. It has pages to play, set picture, world, performance, larp options, game settings, mods and setup.
+A launcher for Larp-Donpollo, written in WPF and PowerShell. Its interface is in English, with Spanish under *Configuration → Idioma / Language*. It has pages to play, set picture, world, performance, larp options, game settings, mods and setup.
 
 ## Install
 
@@ -18,7 +18,7 @@ The `fondos/` folder comes with 98 backgrounds (official promotional artwork © 
 
 ## Español
 
-Launcher en español para Larp-Donpollo, hecho en WPF y PowerShell. Tiene páginas para jugar, imagen, mundo, rendimiento, opciones de larp, ajustes del juego, mods y configuración.
+Launcher para Larp-Donpollo, hecho en WPF y PowerShell. Arranca en inglés; el español se elige en *Configuration → Idioma / Language*. Tiene páginas para jugar, imagen, mundo, rendimiento, opciones de larp, ajustes del juego, mods y configuración.
 
 ### Instalar
 
