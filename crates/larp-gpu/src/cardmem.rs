@@ -212,6 +212,17 @@ fn refresh_look(l: &mut Look) {
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
+/// Whether empty heaps and idle tiles are let go at once: on a tight budget, while the card's
+/// use is past its target (after vodka-rdna `heaps.rs`, empty heaps released within a second
+/// past the system's budget, and VODKA v0.7.7 `heaps.rs`/`sparse.rs`). Without pressure they
+/// wait as before. `LARP_FAST_RELEASE=0`: never.
+pub(crate) fn release_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_FAST_RELEASE").is_ok_and(|v| v.trim() == "0"))
+        && tight_budget()
+        && figures().is_some_and(|f| f.used >= f.target())
+}
+
 pub(crate) fn figures() -> Option<Figures> {
     look().0
 }

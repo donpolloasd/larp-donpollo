@@ -3153,6 +3153,23 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
     }
 }
 
+/// `MINIMIZE_MEMORY` on bottom-level structures on a card under 10 GB: smaller results and
+/// scratch for a slightly slower build (after Kelvaroq `structures.rs`). Decided once for the
+/// run, by the card's memory, so a structure's build, prebuild and updates all carry the same
+/// flags. `LARP_RT_MIN_MEMORY=0` turns it off, `1` on for any card.
+fn minimize_memory(top: bool) -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| match std::env::var("LARP_RT_MIN_MEMORY").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => crate::host::host().is_some_and(|h| {
+            let card = h.adapter_memory();
+            card != 0 && card < (10 << 30)
+        }),
+    });
+    if on && !top { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32 } else { 0 }
+}
+
 /// Whether a structure stays eligible for `COMPACT` copies after a build or in-place update.
 /// An in-place update's D3D12 call has `ALLOW_COMPACTION` stripped (no post-build query on an
 /// update, avoiding NVIDIA hangs), but the structure keeps the compactability and compacted
@@ -3195,7 +3212,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(fast_trace_flags(top, flags) as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS((fast_trace_flags(top, flags) | minimize_memory(top)) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {

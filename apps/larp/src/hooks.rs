@@ -2043,7 +2043,17 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(larp_hle::cardmem::texture_drop())
+    // The player's texture detail, or the streaming pressure's by distance where that asks for
+    // more (`larp_hle::cardmem::band_drop`, LarpCity PR #5691; called here as VODKA v0.7.7
+    // `hooks.rs` and vodka-rdna do). Before, the pressure was stepped and logged but read by
+    // nothing: no streamed texture was ever thinned. `LARP_BAND_DROP=0`: the detail alone.
+    static PRESSURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let pressure = *PRESSURE.get_or_init(|| !std::env::var("LARP_BAND_DROP").is_ok_and(|v| v.trim() == "0"));
+    if pressure {
+        band.saturating_sub(larp_hle::cardmem::band_drop(band))
+    } else {
+        band.saturating_sub(larp_hle::cardmem::texture_drop())
+    }
 }
 
 /// Replaces the title's band choice of streamed textures in the image at

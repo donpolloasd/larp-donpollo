@@ -178,6 +178,10 @@ foreach ($p in ([ordered]@{
     'Último cierre del juego' = 'Last time the game closed'
     'Memoria de video en la última partida' = 'Video memory in the last session'
     'Disco en la última partida' = 'Disk in the last session'
+    'Memoria de video de otros programas' = 'Video memory used by other programs'
+    'Ahora: {0} MB en otros programas' = 'Now: {0} MB in other programs'
+    '. Cerrá los que no uses antes de jugar: es margen que le falta al juego.' = '. Close the ones you do not need before playing: that is headroom the game is missing.'
+    'Windows no dio el dato.' = 'Windows did not report it.'
     'Dónde está el juego y cómo arranca.' = 'Where the game is and how it starts.'
     'Juego' = 'Game'
     'Elegir…' = 'Choose…'
@@ -814,6 +818,29 @@ function Get-Diagnostico {
     $r
 }
 
+# Memoria de video que usan ahora los otros programas (contador "GPU Process Memory" de Windows).
+# No ahorra nada: explica picos cuando Discord, el navegador u OBS ocupan margen de la placa.
+function Get-VramOtros {
+    try {
+        $s = (Get-Counter '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples
+    } catch { return (T 'Windows no dio el dato.') }
+    $por = @{}
+    foreach ($x in $s) {
+        if ($x.InstanceName -notmatch 'pid_(\d+)_') { continue }
+        $p = Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue
+        $n = if ($p) { $p.ProcessName } else { '?' }
+        if ($n -eq 'larp') { continue }
+        $por[$n] = [double]$por[$n] + $x.CookedValue
+    }
+    $tot = [math]::Round((($por.Values | Measure-Object -Sum).Sum) / 1MB)
+    $top = $por.GetEnumerator() | Where-Object { $_.Value -ge 30MB } | Sort-Object Value -Descending | Select-Object -First 5 |
+        ForEach-Object { '{0} {1}' -f $_.Key, [math]::Round($_.Value / 1MB) }
+    $txt = (T 'Ahora: {0} MB en otros programas') -f $tot
+    if ($top) { $txt += ' (' + ($top -join ', ') + ' MB)' }
+    if ($tot -ge 700) { $txt += (T '. Cerrá los que no uses antes de jugar: es margen que le falta al juego.') } else { $txt += '.' }
+    $txt
+}
+
 # ---- Presets por memoria de video (8 / 12 / 16 GB) ----
 $PresetFile = Join-Path $Root 'preset.txt'
 function Get-VramGB {
@@ -1072,6 +1099,7 @@ function Show-Page([string]$name) {
             Add-Row (T 'Último cierre del juego') $diag.Cierre (New-Object Windows.Controls.Border)
             Add-Row (T 'Memoria de video en la última partida') $diag.Memoria (New-Object Windows.Controls.Border)
             Add-Row (T 'Disco en la última partida') $diag.Disco (New-Object Windows.Controls.Border)
+            Add-Row (T 'Memoria de video de otros programas') (Get-VramOtros) (New-Object Windows.Controls.Border)
         }
         'Config' {
             $ui.PagTitulo.Text = (T 'Configuración'); $script:sub = (T 'Dónde está el juego y cómo arranca.')

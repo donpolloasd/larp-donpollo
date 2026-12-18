@@ -64,12 +64,35 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const HEAP: u64 = 64 << 20;
 const MOST: u64 = 32 << 20;
 
+/// The card's heaps on a tight budget (a card under 10 GB): 32 MiB, the smallest that still
+/// holds [`MOST`], so a heap empties and goes back sooner (LarpCity PR #5691, as VODKA v0.7.7
+/// `heaps.rs` `SMALL_CARD_HEAP`). `LARP_CARD_HEAP_MB` (32, 64) picks it; read once the card's
+/// figures are known, [`HEAP`] before.
+fn card_heap_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&s) = SIZE.get() {
+        return s;
+    }
+    match std::env::var("LARP_CARD_HEAP_MB").ok().as_deref().map(str::trim) {
+        Some("32") => return *SIZE.get_or_init(|| 32 << 20),
+        Some("64") => return *SIZE.get_or_init(|| HEAP),
+        _ => {}
+    }
+    if crate::cardmem::figures().is_none() {
+        return HEAP;
+    }
+    *SIZE.get_or_init(|| if crate::cardmem::tight_budget() { 32 << 20 } else { HEAP })
+}
+
 /// A heap's size for `kind`: [`Kind::Zeroed`]'s are smaller
 /// (`LARP_ZEROED_HEAP_MB`, 4 to 64, 16 by default). Their pieces are at most
 /// [`ZEROED_MOST`] and mostly live long (the host copies of title memory), so
 /// one left in a heap keeps the whole heap: the smaller the heaps, the less a
 /// few such pieces hold.
 fn heap_size(kind: Kind) -> u64 {
+    if matches!(kind, Kind::Card | Kind::Brief) {
+        return card_heap_size();
+    }
     if kind != Kind::Zeroed {
         return HEAP;
     }
@@ -456,9 +479,12 @@ fn release(kind: usize, h: Heap) {
 /// Once a second: releases each kind's spare heap that has stayed empty for
 /// [`spare_secs`] (module comment, "Heaps go back").
 pub(crate) fn second() {
-    let secs = spare_secs();
+    let mut secs = spare_secs();
     if secs == 0 {
         return;
+    }
+    if crate::cardmem::release_fast() {
+        secs = 1;
     }
     let mut released = Vec::new();
     {

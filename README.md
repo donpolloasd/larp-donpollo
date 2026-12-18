@@ -40,6 +40,15 @@ Larp-Donpollo **brings together the best ideas from several community projects**
 
 ### Own changes
 
+- **Less VRAM on cards under 10 GB** (new version). It all turns on by itself from the card's memory; 12 GB cards and up stay as before:
+  - Streaming pressure now really thins far textures (it was computed and never applied; LarpCity #5691, VODKA 0.7.7). `LARP_BAND_DROP=0` turns it off.
+  - On a full card, empty heaps and idle tiles are let go after 1 second instead of 30 (vodka-rdna). `LARP_FAST_RELEASE=0` turns it off.
+  - 32 MB heaps instead of 128 (LarpCity #5691) and 4 MB copy slabs instead of 16, so they empty and go back sooner.
+  - Spare scratch capped at 48 MB (was 128), and idle lists drop an indirect buffer past 1 MB (VODKA 0.7.7).
+  - Bottom-level ray tracing structures (BLAS) are built with minimum memory (Kelvaroq). `LARP_RT_MIN_MEMORY=0` turns it off.
+  - The shader translator a submission waits on gets a priority boost, and the exe is built with `codegen-units = 1` (VODKA 0.7.7).
+  - On the test PC, peak VRAM went from 8.04 to 7.07 GB against 1.2.0, and copies plus Bind dropped about 130 MB more.
+- **The launcher shows how much VRAM your other programs use** (diagnostics tab), to explain peaks.
 - **Copy slabs stop growing on a full card** (1.2.1): VODKA 0.7.7 lets them grow, but freed ranges in a slab are never reused, and while playing about 440 MB of them sat dead on an 8 GB card. On a tight budget a full card sends small copies to the packed heaps instead, which are freed with their copies.
 - **Copies on the card capped** at a tenth of the budget on cards under 10 GB (`LARP_COPY_CARD_MB`). This fixes the `0x887A0005` crash when VRAM went past the budget.
 - **Streaming pressure climbs to the top when the card is past its budget** and drops again on its own once there is room.
@@ -70,7 +79,7 @@ Larp-Donpollo **brings together the best ideas from several community projects**
 | Worst moment | 22 |
 | **Shown on screen with Frame Generation 2x** | **~60** |
 
-VRAM stayed between 6.5 and 6.8 GB. Peaks of 7.6 GB were freed by larp on its own, with no crash.
+In the new version, VRAM averaged 6.4 to 6.7 GB depending on the scene, with a 7.07 GB peak over a 25-minute session of chases and shootouts.
 
 ### Settings used
 

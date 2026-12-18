@@ -40,6 +40,15 @@ Larp-Donpollo **junta las mejores ideas de varios proyectos de la comunidad** en
 
 ### Cambios propios
 
+- **Menos VRAM en placas de menos de 10 GB** (versión nueva). Todo se activa solo según la memoria de la placa; las de 12 GB o más quedan como antes:
+  - La presión de streaming ahora sí adelgaza las texturas lejanas (antes se calculaba y no se aplicaba; LarpCity #5691, VODKA 0.7.7). `LARP_BAND_DROP=0` la apaga.
+  - Con la placa llena, los heaps vacíos y los tiles sin uso se sueltan en 1 segundo en vez de 30 (vodka-rdna). `LARP_FAST_RELEASE=0` lo apaga.
+  - Heaps de 32 MB en vez de 128 (LarpCity #5691) y bloques de copias de 4 MB en vez de 16, para que se vacíen y se liberen antes.
+  - El scratch de repuesto queda en 48 MB (antes 128) y las listas en espera sueltan su buffer indirecto si pasa de 1 MB (VODKA 0.7.7).
+  - Las estructuras de ray tracing de abajo (BLAS) se arman en modo de memoria mínima (Kelvaroq). `LARP_RT_MIN_MEMORY=0` lo apaga.
+  - El traductor de shaders que se espera al enviar sube de prioridad, y el exe se compila con `codegen-units = 1` (VODKA 0.7.7).
+  - En la PC de prueba, el pico de VRAM bajó de 8,04 a 7,07 GB contra la 1.2.0, y las copias más el Bind bajaron unos 130 MB más.
+- **El launcher muestra cuánta VRAM usan tus otros programas** (pestaña de diagnóstico), para explicar picos.
 - **Los bloques de copias dejan de crecer con la placa llena** (1.2.1): VODKA 0.7.7 los deja crecer, pero el espacio que se libera dentro de un bloque no se vuelve a usar, y jugando quedaban unos 440 MB muertos en una placa de 8 GB. Con el presupuesto justo, las copias chicas van a los bloques empaquetados, que se liberan junto con sus copias.
 - **Copias de memoria en la placa limitadas** a una décima parte del presupuesto en placas de menos de 10 GB (`LARP_COPY_CARD_MB`). Arregla el cierre `0x887A0005` cuando la VRAM se pasa del presupuesto.
 - **Si la placa se pasa del presupuesto, la presión de streaming sube hasta el máximo** y vuelve a bajar sola cuando hay lugar.
@@ -70,7 +79,7 @@ Larp-Donpollo **junta las mejores ideas de varios proyectos de la comunidad** en
 | Peor momento | 22 |
 | **En pantalla con Frame Generation 2x** | **~60** |
 
-La VRAM se mantuvo entre 6,5 y 6,8 GB, con picos de 7,6 GB que larp liberó solo sin cerrarse.
+En la versión nueva, la VRAM promedió entre 6,4 y 6,7 GB según la escena, con un pico de 7,07 GB en una partida de 25 minutos con persecuciones y tiroteos.
 
 ### Ajustes usados
 

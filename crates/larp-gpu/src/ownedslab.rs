@@ -36,6 +36,24 @@ use windows::Win32::Graphics::Direct3D12::{
 
 /// The bytes of a heap.
 const HEAP: u64 = 16 << 20;
+/// The bytes of a heap on a card under 10 GB: 4 MiB. A heap goes back only with the last copy in
+/// it, so the smaller the heap the sooner it does; at 16 MiB the slabs kept 496-512 MB for 367 MB
+/// of copies alive on the RX 7600 (as `crate::copyheaps`' replay found for its heaps, and VODKA
+/// v0.7.7 `ownedslab.rs`' 16 MiB heaps legacy-only). `LARP_SLAB_HEAP_MB` (4, 8, 16) sets it.
+/// Decided once, at the first heap, so every heap of a run is counted at one size.
+fn heap_bytes() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        match std::env::var("LARP_SLAB_HEAP_MB").ok().as_deref().map(str::trim) {
+            Some("4") => return 4 << 20,
+            Some("8") => return 8 << 20,
+            Some("16") => return HEAP,
+            _ => {}
+        }
+        let card = crate::host::host().map_or(0, |h| h.adapter_memory());
+        if card != 0 && card < (10 << 30) { 4 << 20 } else { HEAP }
+    })
+}
 /// The largest copy placed: one heap holds 16 of them at least.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
@@ -67,7 +85,7 @@ struct Book {
 
 impl Drop for Book {
     fn drop(&mut self) {
-        self.counts.kept.fetch_sub(HEAP, Relaxed);
+        self.counts.kept.fetch_sub(heap_bytes(), Relaxed);
     }
 }
 
@@ -90,13 +108,13 @@ impl Drop for Placed {
 fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
     let at = next.checked_next_multiple_of(ALIGN)?;
     let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
-    (end <= HEAP).then_some((at, end))
+    (end <= heap_bytes()).then_some((at, end))
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive, `kept` bytes of heaps kept, and `slack`.
 fn may_grow_with_slack(live: u64, kept: u64, size: u64, slack: u64) -> bool {
-    kept.saturating_add(HEAP)
+    kept.saturating_add(heap_bytes())
         <= live
             .saturating_add(size)
             .saturating_mul(2)
@@ -154,7 +172,7 @@ impl<H: Clone> Slabs<H> {
             return None;
         }
         let heap = make()?;
-        counts.kept.fetch_add(HEAP, Relaxed);
+        counts.kept.fetch_add(heap_bytes(), Relaxed);
         let book = Arc::new(Book { counts });
         let (at, end) = fit(0, bytes)?;
         counts.live.fetch_add(bytes, Relaxed);
@@ -241,7 +259,7 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let counts = if shared { &SHARED_COUNTS } else { &COUNTS };
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_bytes(),
         Properties: properties(shared),
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -261,7 +279,7 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
     tracing::debug!(
         shared,
         live_mb = counts.live.load(Relaxed) >> 20,
-        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + heap_bytes()) >> 20,
         "host copies: a heap made for buffer copies"
     );
     Some(heap)

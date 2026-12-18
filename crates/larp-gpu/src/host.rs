@@ -2328,6 +2328,20 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             "host device: selected high-performance adapter"
                         );
                         larp_core::crashctx::note_event(&format!("card {name}, driver {driver}, {vram_mb} MB"));
+                        // Tight placed resource alignment (Microsoft's spec "D3D12 Tight Placed
+                        // Resource Alignment", Agility SDK 1.618+): only its tier, in the log, to
+                        // know whether this card and driver offer it before any buffer asks for
+                        // it (`D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT` = 54, one u32 tier).
+                        let mut tight_tier = 0u32;
+                        // SAFETY: a plain query into a u32 the size the runtime expects.
+                        let asked = unsafe {
+                            dev.CheckFeatureSupport(D3D12_FEATURE(54), (&raw mut tight_tier).cast(), size_of_val(&tight_tier) as u32)
+                        };
+                        tracing::info!(
+                            tier = tight_tier,
+                            answered = asked.is_ok(),
+                            "host device: tight placed resource alignment (0 none, 1 buffers)"
+                        );
                         return Ok(dev);
                     }
                     Err(e) => {
@@ -3375,6 +3389,36 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+/// [`SPARE_MOST`] on a tight budget (`crate::cardmem::tight_budget`): the chunks are in the
+/// card's memory (GPU_UPLOAD) where it is offered, so 128 MiB of them kept idle is VRAM the
+/// textures miss (after VODKA v0.7.7, scratch spares trimmed on 8 GB cards).
+/// `LARP_SCRATCH_SPARE_MB` sets it (16 to 128).
+fn spare_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&m) = MOST.get() {
+        return m;
+    }
+    if let Some(mb) = std::env::var("LARP_SCRATCH_SPARE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        return *MOST.get_or_init(|| mb.clamp(16, 128) << 20);
+    }
+    if crate::cardmem::figures().is_none() {
+        return SPARE_MOST;
+    }
+    *MOST.get_or_init(|| if crate::cardmem::tight_budget() { 48 << 20 } else { SPARE_MOST })
+}
+
+/// The largest indirect arguments' buffer an idle list keeps on a tight budget
+/// (`LARP_IDLE_INDIRECT_CAP_MB`, 1 by default; 0 keeps every one, as before).
+fn idle_indirect_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        match std::env::var("LARP_IDLE_INDIRECT_CAP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(0) => u64::MAX,
+            Some(mb) => mb << 20,
+            None => 1 << 20,
+        }
+    })
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -3490,7 +3534,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, spare_most()) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -12233,6 +12277,16 @@ impl HostList {
             // Every submission of the list has run: nothing reads its
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(std::mem::take(&mut scratch.chunks));
+        }
+        // Every submission of the list has run, so nothing reads its indirect arguments' buffer:
+        // on a tight budget one past [`IDLE_INDIRECT_MOST`] is let go rather than kept by an idle
+        // list, which only grew it (after VODKA v0.7.7's cap on idle lists' indirect buffers,
+        // `LARP_IDLE_INDIRECT_CAP_MB`). The next execution that needs one makes it at its size.
+        if crate::cardmem::tight_budget() {
+            let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|(_, cap)| *cap > idle_indirect_most()) {
+                *slot = None;
+            }
         }
     }
 

@@ -933,6 +933,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let target = &pending[0];
             let inner = held(&target.inner);
             if !target.done() {
+                // The submitting thread waits for this translator: raise it, as the title's own
+                // waits do (VODKA v0.7.7 `boost_owner`, list/thin.rs, from VODKA #2091).
+                demand_boost(target.owner.load(Acquire));
                 target.waiters.fetch_add(1, AcqRel);
                 let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
                 target.waiters.fetch_sub(1, Release);
