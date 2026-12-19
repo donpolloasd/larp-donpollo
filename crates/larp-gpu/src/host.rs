@@ -2328,20 +2328,6 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             "host device: selected high-performance adapter"
                         );
                         larp_core::crashctx::note_event(&format!("card {name}, driver {driver}, {vram_mb} MB"));
-                        // Tight placed resource alignment (Microsoft's spec "D3D12 Tight Placed
-                        // Resource Alignment", Agility SDK 1.618+): only its tier, in the log, to
-                        // know whether this card and driver offer it before any buffer asks for
-                        // it (`D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT` = 54, one u32 tier).
-                        let mut tight_tier = 0u32;
-                        // SAFETY: a plain query into a u32 the size the runtime expects.
-                        let asked = unsafe {
-                            dev.CheckFeatureSupport(D3D12_FEATURE(54), (&raw mut tight_tier).cast(), size_of_val(&tight_tier) as u32)
-                        };
-                        tracing::info!(
-                            tier = tight_tier,
-                            answered = asked.is_ok(),
-                            "host device: tight placed resource alignment (0 none, 1 buffers)"
-                        );
                         return Ok(dev);
                     }
                     Err(e) => {
@@ -3521,6 +3507,28 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         gpu,
         card,
     })
+}
+
+/// Frees every scratch chunk kept for the next list ([`SPARE`]) and returns their bytes: for a
+/// card past its budget at the top streaming pressure (`crate::cardmem` `pressure_trim`). A list
+/// that needs one afterwards makes it.
+pub(crate) fn trim_spare_chunks() -> u64 {
+    let kept = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.bytes = 0;
+        std::mem::take(&mut spare.kept)
+    };
+    let mut bytes = 0;
+    for (_, size) in &kept {
+        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(*size, Ordering::Relaxed);
+        ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(*size, Ordering::Relaxed);
+        bytes += *size;
+    }
+    // Freed outside the lock.
+    drop(kept);
+    bytes
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,

@@ -506,6 +506,33 @@ pub(crate) fn second() {
     }
 }
 
+/// Releases every empty heap of the card's own memory ([`Kind::Card`], [`Kind::Brief`]) now, the
+/// spare of each kind too, and returns their bytes: for a card past its budget that stays there
+/// (`crate::cardmem` `pressure_trim`). A kind asking again makes a heap, as after a spare's idle
+/// seconds.
+pub(crate) fn trim_empty() -> u64 {
+    let mut released = Vec::new();
+    {
+        let mut pools = pools();
+        for kind in [Kind::Card as usize, Kind::Brief as usize] {
+            let pool = &mut pools[kind];
+            for i in 0..pool.heaps.len() {
+                if pool.heaps[i].as_ref().is_some_and(Heap::empty)
+                    && let Some(h) = pool.heaps[i].take()
+                {
+                    pool.less_free(h.size);
+                    released.push((kind, h));
+                }
+            }
+        }
+    }
+    let bytes = released.iter().map(|(_, h)| h.size).sum();
+    for (kind, h) in released {
+        release(kind, h);
+    }
+    bytes
+}
+
 /// For the memory line (`crate::hostmem`, `LARP_MEM_LINE`): by kind with
 /// heaps, how many and their size, their free bytes, the least they were
 /// since the last line, the empty heaps, the largest free piece and the

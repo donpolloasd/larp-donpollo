@@ -36,10 +36,10 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`chunk_bytes`]: a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
+//!   pieces' bytes on [`chunk_bytes`], not [`LARGE`] bytes a buffer: a drive as a
 //!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
 //!   are placed first fit, which keeps them low and the chunks few. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
@@ -133,7 +133,27 @@ const OWN: u64 = LARGE / 2;
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
 /// buffer holds.
-const CHUNK: u64 = 4 << 20;
+const CHUNK_BIG: u64 = 4 << 20;
+
+/// [`CHUNK_BIG`], or 2 MiB on a card of 8 GB or less: a piece holds the chunks it lies on, so
+/// smaller ones keep fewer idle bytes mapped (idea 26 of the 8 GB list), at more mappings.
+/// `LARP_GEOMETRY_CHUNK_MB` (2, 4) sets it. Decided once.
+fn chunk_bytes() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&s) = SIZE.get() {
+        return s;
+    }
+    match std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().as_deref().map(str::trim) {
+        Some("2") => return *SIZE.get_or_init(|| 2 << 20),
+        Some("4") => return *SIZE.get_or_init(|| CHUNK_BIG),
+        _ => {}
+    }
+    if crate::cardmem::figures().is_none() {
+        return CHUNK_BIG;
+    }
+    *SIZE.get_or_init(|| if crate::cardmem::small_card_fix(&SMALL, "LARP_GEOMETRY_CHUNK_SMALL") { 2 << 20 } else { CHUNK_BIG })
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -417,7 +437,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk_bytes(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );

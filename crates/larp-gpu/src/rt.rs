@@ -1592,12 +1592,41 @@ fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
 /// own bytes and not the 64 KiB a buffer of its own is placed on; one slab is one piece of a heap of
 /// `crate::heaps` (made and released without the kernel's allocation). Not measured: the sizes
 /// of the prebuilt structures alive (the report gives their bytes against the slabs').
-const SLAB: u64 = 4 << 20;
+const SLAB_BIG: u64 = 4 << 20;
+
+/// [`SLAB_BIG`], or 2 MiB on a card of 8 GB or less: a slab with one structure left in it keeps
+/// all its bytes, so smaller ones keep less (idea 28 of the 8 GB list). `LARP_RT_SLAB_MB` (2, 4)
+/// sets it. Decided once.
+fn slab_bytes() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&s) = SIZE.get() {
+        return s;
+    }
+    match std::env::var("LARP_RT_SLAB_MB").ok().as_deref().map(str::trim) {
+        Some("2") => return *SIZE.get_or_init(|| 2 << 20),
+        Some("4") => return *SIZE.get_or_init(|| SLAB_BIG),
+        _ => {}
+    }
+    // Until the card's figures are known the old size is used and nothing is remembered.
+    if crate::cardmem::figures().is_none() {
+        return SLAB_BIG;
+    }
+    *SIZE.get_or_init(|| if crate::cardmem::small_card_fix(&SMALL, "LARP_RT_SLAB_SMALL") { 2 << 20 } else { SLAB_BIG })
+}
+
+/// Bytes of structures leased and of the slabs they lie in, for the card memory summary.
+pub(crate) fn structure_bytes() -> [u64; 2] {
+    let s = slabs();
+    [s.leased, s.by_id.values().map(|b| b.len).sum()]
+}
 
 /// A structure over this many bytes has a slab of its own, of its size: one over half a slab
 /// would leave the rest of it to smaller ones only (as `crate::pieces` gives a piece over half
 /// a large buffer a buffer of its own).
-const SLAB_OWN: u64 = SLAB / 2;
+fn slab_own() -> u64 {
+    slab_bytes() / 2
+}
 
 /// A buffer of the layer's in the structures' state that prebuilt structures lie in, several to
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
@@ -1655,11 +1684,11 @@ unsafe impl Send for Lease {}
 
 impl Lease {
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
-    /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
+    /// over [`slab_own`] bytes, a slab of its own. `None` when no buffer could be made (counted).
     fn take(size: u64) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
         let mut s = slabs();
-        let found = if len > SLAB_OWN {
+        let found = if len > slab_own() {
             None
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
@@ -1667,7 +1696,7 @@ impl Lease {
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
+                let whole = if len > slab_own() { len } else { slab_bytes() };
                 let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
                 crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
                 // SAFETY: a live buffer.
@@ -1716,7 +1745,7 @@ impl Drop for Lease {
 #[cfg(feature = "diagnostics")]
 fn slab_counts() -> (u64, u64, usize, u64, usize) {
     let s = slabs();
-    let own = s.by_id.values().filter(|b| b.len != SLAB).count();
+    let own = s.by_id.values().filter(|b| b.len != slab_bytes()).count();
     (s.leases, s.leased, s.by_id.len(), s.by_id.values().map(|b| b.len).sum(), own)
 }
 
