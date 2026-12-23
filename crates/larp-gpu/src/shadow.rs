@@ -2354,6 +2354,14 @@ impl Shadow {
         self.id
     }
 
+    /// A list holds the copy: of memory the GPU owns, noted as its last use ([`owned_report_line`]).
+    #[inline]
+    pub(crate) fn note_held(&self) {
+        if self.owned {
+            crate::host::note_used(&self.used);
+        }
+    }
+
     /// An answer of [`find`] the bind path kept (`crate::draw`) is used again: a window's use is noted
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
@@ -2698,11 +2706,16 @@ impl Shadow {
         (self.fed_mapped != 0).then_some(self.fed_mapped as *mut u8)
     }
 
-    /// What vodka's `LARP_HEAP_DIRECT` asks for the fed heap's mapping (`crate::heapfeed::direct`).
-    /// This tree writes the mapped fed heap its own way ([`Shadow::fed_mapped`],
-    /// `crate::perf_flags::fed_gpu_upload`), so that path is given none and never starts.
+    /// The fed heap's mapping for the writes in place (`crate::heapfeed::direct`), with
+    /// `LARP_HEAP_DIRECT=1`. (It gave none in larp-amd 4.7, and nothing else wrote through
+    /// [`Shadow::fed_mapped`]: the heap lay in a GPU upload heap and its bytes still went up by the
+    /// copy queue, some 30 MB in 150 to 900 copies a frame, the graphics queue behind them for 5 to
+    /// 6 ms a frame on an RX 7600.)
     pub(crate) fn fed_mapping(&self) -> Option<*mut u8> {
-        None
+        if !crate::heapfeed::direct_wanted() {
+            return None;
+        }
+        self.fed_mapped()
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -5641,6 +5654,12 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// for a big one with `cards`, a buffer in the card's memory that shaders
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
+    mirrored_in(start, len, card_only, false)
+}
+
+/// [`mirrored`], or with `pc_only` a copy in the PC's memory whatever room the card has
+/// ([`demote_cold`]): not marked spilled either, so nothing promotes it back.
+fn mirrored_in(start: u64, len: u64, card_only: bool, pc_only: bool) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
     let host = host()?;
     let mut spilled = false;
@@ -5668,7 +5687,7 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
         return None;
     };
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
-    let (buffer, card) = match on_card.or_else(|| card_for(size, &mut spilled)) {
+    let (buffer, card) = match on_card.or_else(|| if pc_only { None } else { card_for(size, &mut spilled) }) {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
             tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a buffer's is in the card's memory");
@@ -6114,6 +6133,195 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     old.place.promoted();
     crate::host::retire(old);
     true
+}
+
+/// Whether cold copies in the card go back to the PC's memory ([`demote_cold`]): `LARP_CARD_DEMOTE=0`
+/// leaves them (LNX-xsp 1.1.0 `LARP_CARD_DEMOTE`, the layer choosing what the system would
+/// otherwise move by itself past the budget).
+pub(crate) fn demote_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_CARD_DEMOTE").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// A measurement, at info: what the card's memory holds of host copies, and why
+/// [`demote_cold`] would leave each of them.
+pub(crate) fn copies_line(idle_ms: u64) {
+    const NAMES: usize = 6;
+    let mut n = [0u64; NAMES];
+    let mut bytes = [0u64; NAMES];
+    {
+        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        for c in carded.iter().filter_map(std::sync::Weak::upgrade).filter(|c| c.card.is_some()) {
+            // The first reason that holds, in the order [`demote_cold`] asks. (The table's
+            // reference and this one make two.)
+            let why = if c.owned {
+                0
+            } else if c.window {
+                1
+            } else if Arc::strong_count(&c) != 2 {
+                2
+            } else if !crate::host::long_ago(c.used.load(Ordering::Relaxed), idle_ms, 60) {
+                3
+            } else if c.writes_pending() {
+                4
+            } else {
+                5
+            };
+            n[why] += 1;
+            bytes[why] += c.len.next_multiple_of(1 << 16);
+        }
+    }
+    let owned_bytes = OWNED_LIVE[1].load(Ordering::Relaxed);
+    tracing::info!(
+        owned_n = n[0],
+        owned_mb = bytes[0] >> 20,
+        window_n = n[1],
+        window_mb = bytes[1] >> 20,
+        held_n = n[2],
+        held_mb = bytes[2] >> 20,
+        recent_n = n[3],
+        recent_mb = bytes[3] >> 20,
+        writing_n = n[4],
+        writing_mb = bytes[4] >> 20,
+        movable_n = n[5],
+        movable_mb = bytes[5] >> 20,
+        all_gpu_owned_mb = owned_bytes >> 20,
+        "vram measure: host copies in the card, by why they cannot be moved to the PC's memory"
+    );
+}
+
+/// Every half minute or so, in every build: of the copies of memory the GPU owns, those no list has
+/// held for 10 s and for 60 s (copies the shaders only reach through the address walks are not
+/// noted, so this is an upper bound of what is unused), and the title memory that more than one of
+/// them covers. Waits for no lock: a line is skipped instead.
+pub(crate) fn owned_report_line() {
+    let mut seen = std::collections::HashSet::new();
+    // (title start, title bytes, last use)
+    let mut all: Vec<(u64, u64, u64)> = Vec::new();
+    {
+        let mut add = |s: &Arc<Shadow>| {
+            if s.owned && !s.fed && !s.pieces && s.uploaded.is_none() && seen.insert(Arc::as_ptr(s) as usize) {
+                all.push((s.start, s.len, s.used.load(Ordering::Relaxed)));
+            }
+        };
+        {
+            let Ok(map) = BUFFERS.try_read() else { return };
+            for entry in map.values() {
+                if let Some(s) = &entry.shadow {
+                    add(s);
+                }
+            }
+        }
+        let Ok(loose) = LOOSE.try_lock() else { return };
+        for s in loose.values() {
+            add(s);
+        }
+    }
+    all.sort_unstable();
+    let size = |len: u64| len.next_multiple_of(1 << 16);
+    let mut idle = [[0u64; 2]; 2];
+    let (mut bytes, mut covered, mut repeated_n, mut repeated_bytes, mut until) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut last = (0u64, 0u64);
+    for &(start, len, used) in &all {
+        bytes += size(len);
+        for (i, (ms, frames)) in [(10_000, 300), (60_000, 1800)].into_iter().enumerate() {
+            if crate::host::long_ago(used, ms, frames) {
+                idle[i][0] += 1;
+                idle[i][1] += size(len);
+            }
+        }
+        if (start, len) == last {
+            repeated_n += 1;
+            repeated_bytes += size(len);
+        }
+        last = (start, len);
+        let end = start + len;
+        covered += end.saturating_sub(until.max(start));
+        until = until.max(end);
+    }
+    let title: u64 = all.iter().map(|c| c.1).sum();
+    tracing::info!(
+        copies = all.len(),
+        copies_mb = bytes >> 20,
+        idle10s_n = idle[0][0],
+        idle10s_mb = idle[0][1] >> 20,
+        idle60s_n = idle[1][0],
+        idle60s_mb = idle[1][1] >> 20,
+        same_range_n = repeated_n,
+        same_range_mb = repeated_bytes >> 20,
+        overlapped_mb = (title - covered) >> 20,
+        rounding_mb = (bytes - title) >> 20,
+        "vram count: copies of memory the GPU owns, by last use and by shared title memory"
+    );
+}
+
+/// Takes `candidates` (a size each, in the order given) up to `most` bytes.
+fn within(candidates: impl IntoIterator<Item = u64>, most: u64) -> Vec<usize> {
+    let mut taken = 0u64;
+    let mut out = Vec::new();
+    for (i, bytes) in candidates.into_iter().enumerate() {
+        if taken + bytes > most {
+            continue;
+        }
+        taken += bytes;
+        out.push(i);
+    }
+    out
+}
+
+/// Sends back to the PC's memory the host copies of title buffers that sit in the card's memory
+/// and nothing has asked for in `idle_ms` (and 60 frames), up to `most` bytes, largest first;
+/// returns the bytes. A copy is the title's memory as the GPU reads it, rebuilt from the title
+/// memory when bound again, so a cold one loses nothing: the next bind refreshes it in the PC's
+/// memory. Only copies of buffers (not windows, not memory the GPU owns), held by the table
+/// alone (no recorded list holds it), with no shader writing it and no flight in the air over
+/// its range. Built as the replacement first and swapped in as [`place_move`] does, so a failed
+/// one leaves the copy where it was. The image is the same: only where the bytes lie changes.
+pub(crate) fn demote_cold(most: u64, idle_ms: u64) -> u64 {
+    let mut cold: Vec<Arc<Shadow>> = {
+        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        carded
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|c| {
+                c.card.is_some()
+                    && !c.owned
+                    && !c.window
+                    // The table's, the sweep's own: no list holds it.
+                    && Arc::strong_count(c) == 2
+                    && crate::host::long_ago(c.used.load(Ordering::Relaxed), idle_ms, 60)
+            })
+            .collect()
+    };
+    cold.sort_by_key(|c| std::cmp::Reverse(c.len));
+    let sizes: Vec<u64> = cold.iter().map(|c| c.len.next_multiple_of(1 << 16)).collect();
+    let mut demoted = 0;
+    for i in within(sizes.iter().copied(), most) {
+        let copy = &cold[i];
+        let (start, len) = copy.span();
+        if crate::host::flights_write(start as usize, (start + len) as usize) || copy.writes_pending() {
+            continue;
+        }
+        let Some(replacement) = mirrored_in(start, len, false, true) else { continue };
+        let replacement = Arc::new(replacement);
+        let old = {
+            let mut map = buffers_mut();
+            let Some(entry) = map
+                .range_mut((start, 0)..=(start, usize::MAX))
+                .map(|(_, entry)| entry)
+                .find(|entry| entry.shadow.as_ref().is_some_and(|shadow| Arc::ptr_eq(shadow, copy)))
+            else {
+                continue;
+            };
+            let Some(old) = entry.shadow.replace(replacement) else { continue };
+            crate::descriptor::stage::changed(start, entry.end);
+            old
+        };
+        old.place.promoted();
+        crate::host::retire(old);
+        demoted += sizes[i];
+    }
+    demoted
 }
 
 /// For device-removed reports: the copy of title memory whose host range
@@ -7334,5 +7542,17 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+}
+
+#[cfg(test)]
+mod demote_tests {
+    #[test]
+    fn a_pass_takes_what_fits_and_skips_what_does_not() {
+        // (Largest first, as the pass sorts them.)
+        assert_eq!(super::within([100, 60, 50, 30], 150), vec![0, 2]);
+        assert_eq!(super::within([200, 10], 150), vec![1]);
+        assert!(super::within([], 150).is_empty());
+        assert!(super::within([10], 0).is_empty());
     }
 }

@@ -981,6 +981,9 @@ pub(crate) struct Kept {
     /// It views a texture (`super::host::is_texture_view`), found at its
     /// making: a bind asks it of every entry it takes.
     is_texture: bool,
+    /// It names the title's resource object and that is a buffer, found at
+    /// its making: the object may be gone when the view is let go.
+    buffer: bool,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
 }
@@ -994,7 +997,7 @@ impl Drop for Kept {
         if self.staged.resource.is_some()
             && let Some(heap) = heap()
         {
-            super::host::null_for(&self.view, cpu(heap, self.staged.slot));
+            super::host::null_for_known(&self.view, Some(self.buffer), cpu(heap, self.staged.slot));
             super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
         }
     }
@@ -2093,8 +2096,10 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         why: crate::nullviews::last(),
     };
     let is_texture = super::host::is_texture_view(&view);
+    let names_buffer = super::host::names_buffer(&view);
     let kept = Arc::new(Kept {
         staged,
+        buffer: names_buffer,
         view,
         is_texture,
         key,

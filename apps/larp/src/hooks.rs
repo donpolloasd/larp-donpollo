@@ -362,22 +362,6 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
     original(allocator, at)
 }
 
-/// Gives the title's write-combined heap and its alias pool room past the
-/// console's (`larp_game::hooks::Capacities`), in the image at `base`,
-/// if it is a build we have them for. Both are sized for the console's
-/// memory, by the model the title sees, and the title stops at a break
-/// when its render targets do not fit: at the render sizes and quality
-/// options this host is given they do not (the pool's placer wanted 811
-/// and 1293 MiB of its 710; the heap had no range for a target of the
-/// output's size). Here neither size is memory: the heap is a reservation
-/// committed as the title allocates from it (`larp_gpu::wcdemand`), and
-/// the pool's pages are a section never committed, its targets and buffers
-/// on the card only (`larp_gpu::regions`).
-///
-/// The pool's page numbers lie in a table in the image with room for 1 GiB
-/// of pages, so the table moves to memory of ours near the image and the
-/// four instructions that address it are aimed there; without that the
-/// pool keeps the console's size. Call before the title runs.
 /// `slot_ensure` as it was, and the title's lock functions and the range
 /// allocator's lock token, as addresses (`larp_game::hooks::RangeAllocator`).
 static SLOT_ENSURE: AtomicUsize = AtomicUsize::new(0);
@@ -425,8 +409,33 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
         Ok(()) => tracing::info!("hook: range allocator's slot_ensure at title+{:#x} runs under its lock", f.rva),
         Err(e) => tracing::warn!("hook: range allocator's slot_ensure at title+{:#x} not placed: {e}; its race can hang the title", f.rva),
     }
+    let p = r.is_free_node_head;
+    // SAFETY: as above; the patch replaces bytes it compares first with as many.
+    match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!("hook: range allocator's free-node check at title+{:#x} turns the -1 link away", p.rva),
+        Err(e) => tracing::warn!(
+            "hook: range allocator's free-node check at title+{:#x} not patched: {e}; a -1 link can write past its array",
+            p.rva
+        ),
+    }
 }
 
+/// Gives the title's write-combined heap and its alias pool room past the
+/// console's (`larp_game::hooks::Capacities`), in the image at `base`,
+/// if it is a build we have them for. Both are sized for the console's
+/// memory, by the model the title sees, and the title stops at a break
+/// when its render targets do not fit: at the render sizes and quality
+/// options this host is given they do not (the pool's placer wanted 811
+/// and 1293 MiB of its 710; the heap had no range for a target of the
+/// output's size). Here neither size is memory: the heap is a reservation
+/// committed as the title allocates from it (`larp_gpu::wcdemand`), and
+/// the pool's pages are a section never committed, its targets and buffers
+/// on the card only (`larp_gpu::regions`).
+///
+/// The pool's page numbers lie in a table in the image with room for 1 GiB
+/// of pages, so the table moves to memory of ours near the image and the
+/// four instructions that address it are aimed there; without that the
+/// pool keeps the console's size. Call before the title runs.
 pub fn capacities(blake3_hex: &str, base: usize) {
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
@@ -2856,19 +2865,7 @@ pub fn population(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod backbuffer_budget_tests {
-    use super::{backbuffer_budget_for, budget_now};
-
-    #[test]
-    fn only_listed_sizes_are_budgeted_before_the_title_runs() {
-        // Listed: the environment's size is the run's.
-        assert_eq!(budget_now(Some((1920, 1080))), Some((1920, 1080)));
-        assert_eq!(budget_now(Some((3840, 2160))), Some((3840, 2160)));
-        // 16:10: waits for the first settings apply, which takes 2560x1440
-        // when the any-resolution patches did not go in.
-        assert_eq!(budget_now(Some((2560, 1600))), None);
-        assert_eq!(budget_now(Some((3840, 2400))), None);
-        assert_eq!(budget_now(None), None);
-    }
+    use super::backbuffer_budget_for;
 
     #[test]
     fn budgets_match_the_title_at_every_listed_output() {

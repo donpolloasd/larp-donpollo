@@ -48,12 +48,15 @@ Larp-Donpollo **brings together the best ideas from several community projects**
   - Bottom-level ray tracing structures (BLAS) are built with minimum memory (Kelvaroq). `LARP_RT_MIN_MEMORY=0` turns it off.
   - The shader translator a submission waits on gets a priority boost, and the exe is built with `codegen-units = 1` (VODKA 0.7.7).
   - On the test PC, peak VRAM went from 8.04 to 7.07 GB against 1.2.0, and copies plus Bind dropped about 130 MB more.
-  - 1.2.3: ray tracing structure slabs and geometry chunks of 2 MB instead of 4 on cards of 8 GB or less, so a slab or chunk with one piece left keeps less (`LARP_RT_SLAB_MB`, `LARP_GEOMETRY_CHUNK_MB`; 4 brings the old size back). At the top streaming pressure with the card past its budget, idle scratch chunks and empty card heaps are let go (`LARP_PRESSURE_TRIM=0` turns it off). `LARP_PRESSURE_EXTRA=1` adds a harsher level that thins near textures too; it is off, because it made the game unplayable. The log now notes the ray tracing structures' bytes.
+  - 1.2.3: ray tracing structure slabs and geometry chunks of 2 MB instead of 4 on cards of 8 GB or less, so a slab or chunk with one piece left keeps less (`LARP_RT_SLAB_MB=4` brings the old slab size back). At the top streaming pressure with the card past its budget, idle scratch chunks and empty card heaps are let go (`LARP_PRESSURE_TRIM=0` turns it off). `LARP_PRESSURE_EXTRA=1` adds a harsher level that thins near textures too; it is off, because it made the game unplayable. The log now notes the ray tracing structures' bytes.
+  - 1.2.4: geometry and ray tracing data in small 4 MB heaps, geometry chunks of 256 KB on cards of 8 GB or less (`LARP_GEOMETRY_CHUNK_KB`; it replaces `LARP_GEOMETRY_CHUNK_MB`), and the alias pool (render targets) in shared tiles on AMD cards under 10 GB. After going past the budget the layer keeps giving memory back until there is room (`LARP_SPILL_RECOVERY=0` turns it off), and copies nothing has read for 5 s go to the PC's memory (`LARP_CARD_DEMOTE=0`). Tested on an RX 7600 only.
+  - **To turn the 1.2.4 changes off**, create a text file in `bin\` with just a `0` in it: `alias-tiles.txt` for the shared tiles (they also turn themselves off after a GPU crash; delete `bin\alias-tiles.failed` to try again), `cajas-tiles.txt` for the small heaps.
 - **The launcher shows how much VRAM your other programs use** (diagnostics tab), to explain peaks.
 - **Copy slabs stop growing on a full card** (1.2.1): VODKA 0.7.7 lets them grow, but freed ranges in a slab are never reused, and while playing about 440 MB of them sat dead on an 8 GB card. On a tight budget a full card sends small copies to the packed heaps instead, which are freed with their copies.
 - **Copies on the card capped** at a tenth of the budget on cards under 10 GB (`LARP_COPY_CARD_MB`). This fixes the `0x887A0005` crash when VRAM went past the budget.
 - **Streaming pressure climbs to the top when the card is past its budget** and drops again on its own once there is room.
-- **Disk read-ahead** along the last route and by chunks (`LARP_READAHEAD`, `LARP_READAHEAD_GB`).
+- **Disk read-ahead** along the last route and by chunks (`LARP_READAHEAD`, `LARP_READAHEAD_GB`); off in HDD mode.
+- **Known issue:** opening the map can sometimes freeze the game on a blue screen; save before opening it.
 - **Null-read guard** in the script VM (`LARP_SCRIPT_NULL_GUARD`).
 - **Larp-Donpollo Launcher:** a launcher of our own, in English and Spanish (*Configuration → Idioma / Language*), in [`launcher-donpollo/`](launcher-donpollo/). Since 1.2 it plays the Rockstar intro (it used to be skipped, leaving a black screen) and turns on HDD mode by itself when the game's folder is on a hard drive. Since 1.2.1 it tells you when a new version is out (that check never ran before).
 - **VRAM presets in the launcher: 8, 12 and 16 GB.** On *Automatic* (the default) the launcher reads your card's memory before you play and picks the matching one. A preset sets the console (S or X), texture detail, global illumination, reflections, FSR mode and streaming memory. Ray tracing and frame generation stay on. Cards with more than 8 GB are not held to the 8 GB limits: the copy cap and the tighter placement apply only under 10 GB.
@@ -80,7 +83,9 @@ Larp-Donpollo **brings together the best ideas from several community projects**
 | Worst moment | 22 |
 | **Shown on screen with Frame Generation 2x** | **~60** |
 
-In the new version, VRAM averaged 6.4 to 6.7 GB depending on the scene, with a 7.07 GB peak over a 25-minute session of chases and shootouts.
+In 1.2.4, the highest VRAM use logged in a session of about 30 minutes was 6,548 MB, with 6,964 MB available, and driving through downtown for about 8 minutes stayed at or near the 30 fps cap.
+
+In 1.2.2, VRAM averaged 6.4 to 6.7 GB depending on the scene, with a 7.07 GB peak over a 25-minute session of chases and shootouts.
 
 ### Settings used
 

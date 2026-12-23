@@ -35,7 +35,7 @@ const NULL_KIND_BUF_UAV_RAW: u8 = 5;
 const NULL_KIND_BUF_UAV_FLOAT: u8 = 6;
 
 fn null_kind_for(view: &View) -> u8 {
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    let is_buffer = |r: &usize| views_buffer(*r, view_desc(view));
     match view {
         View::Constant(..) => NULL_KIND_CBV,
         View::Placed(false, resource, _) if resource[0] == 1 => NULL_KIND_BUF_SRV,
@@ -194,6 +194,25 @@ fn names_title_texture(view: &View) -> bool {
         View::Shader(..) | View::Unordered(..) => true,
         View::Placed(_, resource, _) => resource[0] != BUFFER,
         View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_) => false,
+    }
+}
+
+/// The title's description of a view that names its resource object.
+fn view_desc(view: &View) -> Option<&[u32; 10]> {
+    match view {
+        View::Shader(_, desc) | View::Unordered(_, _, desc) => desc.as_ref(),
+        _ => None,
+    }
+}
+
+/// Whether a view that names the title's resource object is of a buffer;
+/// asked while that object lives ([`null_for_known`]).
+pub(crate) fn names_buffer(view: &View) -> bool {
+    match view {
+        View::Shader(r, _) | View::Unordered(r, ..) => {
+            crate::resource::buffer_bytes(*r as crate::object::This).is_some()
+        }
+        _ => false,
     }
 }
 
@@ -4082,8 +4101,37 @@ pub(crate) mod texture_check {
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    null_for_known(view, None, at);
+}
+
+/// Whether `view`, over the title's resource object `r` with description
+/// `desc`, views a buffer. The description says it where it names a
+/// dimension; only without one is the object asked, which must then be alive.
+fn views_buffer(r: usize, desc: Option<&[u32; 10]>) -> bool {
+    match desc {
+        Some(d) if d[1] != 0 => d[1] == 1,
+        _ => crate::resource::buffer_bytes(r as crate::object::This).is_some(),
+    }
+}
+
+#[test]
+fn a_described_views_kind_is_told_without_its_resource() {
+    // No resource object lives at this address: reading it would fault.
+    let gone = 0x10usize;
+    let mut desc = [0u32; 10];
+    desc[1] = 1;
+    assert!(views_buffer(gone, Some(&desc)));
+    desc[1] = 4;
+    assert!(!views_buffer(gone, Some(&desc)));
+}
+
+/// [`null_for`], with whether the view is of a buffer where that was found
+/// while its resource lived (`known`): a view let go late (a kept one on the
+/// reaper thread) outlives the title's resource object, which is then not to
+/// be read.
+pub(super) fn null_for_known(view: &View, known: Option<bool>, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    let is_buffer = |r: &usize| known.unwrap_or_else(|| views_buffer(*r, view_desc(view)));
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (

@@ -90,6 +90,9 @@ fn card_heap_size() -> u64 {
 /// one left in a heap keeps the whole heap: the smaller the heaps, the less a
 /// few such pieces hold.
 fn heap_size(kind: Kind) -> u64 {
+    if kind.of_tiles() {
+        return tile_heap_size().unwrap_or(HEAP);
+    }
     if matches!(kind, Kind::Card | Kind::Brief) {
         return card_heap_size();
     }
@@ -105,6 +108,56 @@ fn heap_size(kind: Kind) -> u64 {
             .unwrap_or(16)
             << 20
     })
+}
+
+/// The size of the heaps apart that [`Tiles`] are cut from, `None` where they lie in the card's
+/// heaps with the placed buffers, as before. 4 MiB on a tight budget: in heaps of 32 MiB a few
+/// chunks of streamed geometry or of ray tracing's memory, left after a place was driven out of,
+/// held the whole heap, up to 1.2 GB of free space on an RX 7600 past its budget.
+///
+/// `LARP_TILE_HEAP_MB`, or the first word of a file `cajas-tiles.txt` beside the program: 2, 4,
+/// 8 or 16, and `0` for `None`. Read once the card's figures are known.
+fn tile_heap_size() -> Option<u64> {
+    static SIZE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(&size) = SIZE.get() {
+        return size;
+    }
+    crate::cardmem::figures()?;
+    *SIZE.get_or_init(|| {
+        let file = || {
+            let path = std::env::current_exe().ok()?.parent()?.join("cajas-tiles.txt");
+            std::fs::read_to_string(path).ok()
+        };
+        let word = std::env::var("LARP_TILE_HEAP_MB").ok().or_else(file);
+        let asked = word
+            .as_deref()
+            .and_then(|w| w.trim_start_matches('\u{feff}').split_whitespace().next())
+            .and_then(|w| w.parse::<u64>().ok())
+            .filter(|mb| [0, 2, 4, 8, 16].contains(mb));
+        let mb = asked.unwrap_or(if crate::cardmem::tight_budget() { 4 } else { 0 });
+        tracing::info!(mb, asked = asked.is_some(), "tiles of reserved buffers: the size of the heaps apart they are cut from (0: the card's heaps)");
+        (mb != 0).then_some(mb << 20)
+    })
+}
+
+/// The empty heaps a kind keeps for its next pieces: one, or [`TILE_SPARES`] of tiles' small
+/// ones, so that what comes and goes does not make and release a heap each time; one of them too
+/// while the card is short of memory ([`second`] looks).
+fn spares(kind: Kind) -> usize {
+    if kind.of_tiles() && !SHORT.load(Ordering::Relaxed) { TILE_SPARES } else { 1 }
+}
+const TILE_SPARES: usize = 8;
+static SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Heaps of tiles made since the start, the microseconds their creations took and the longest.
+static TILE_HEAPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The bytes of `free` that whole windows of `size` cover: what heaps of that size, with the same
+/// pieces at the same places, would have empty.
+fn whole_windows(free: &BTreeMap<u64, u64>, size: u64) -> u64 {
+    free.iter()
+        .map(|(&at, &len)| ((at + len) / size * size).saturating_sub(at.next_multiple_of(size)))
+        .sum()
 }
 
 /// How long a kind's spare heap may stay empty before it is released
@@ -149,18 +202,29 @@ pub(crate) enum Kind {
     /// heap made for a burst of them kept the long-lived pieces placed in
     /// it meanwhile. `LARP_CARD_SPLIT=0` places them with the others.
     Brief = 5,
+    /// The card's memory, for [`Tiles`] of one tile (ray tracing's structure memory), in small
+    /// heaps of their own ([`tile_heap_size`]). Apart from the wider ones: a hole of one tile
+    /// holds none of those.
+    TilesFine = 6,
+    /// As [`Kind::TilesFine`], for wider pieces (streamed geometry, positions' pool).
+    TilesWide = 7,
 }
 
-const KINDS: usize = 6;
+const KINDS: usize = 8;
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if matches!(self, Kind::Card | Kind::Zeroed | Kind::Brief) {
+        if matches!(self, Kind::Card | Kind::Zeroed | Kind::Brief | Kind::TilesFine | Kind::TilesWide) {
             crate::hostmem::Place::Card
         } else {
             crate::hostmem::Place::Pc
         }
+    }
+
+    /// Whether its heaps hold only [`Tiles`].
+    fn of_tiles(self) -> bool {
+        matches!(self, Kind::TilesFine | Kind::TilesWide)
     }
 
     /// The kind whose heaps it is cut from: [`Kind::Brief`] is
@@ -274,7 +338,7 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
             .iter()
             .enumerate()
             .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
+                let h = h.as_ref().filter(|h| h.free_bytes >= len)?;
                 let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
                 Some((h.free_bytes, i, at, n))
             })
@@ -302,7 +366,7 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card | Kind::Brief => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::Brief | Kind::TilesFine | Kind::TilesWide => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -317,6 +381,7 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    let started = std::time::Instant::now();
     // SAFETY: plain creation.
     let made = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Heap); unsafe { device.CreateHeap(&desc, &mut heap) } };
     let Some(heap) = made.as_ref().ok().and(heap) else {
@@ -339,10 +404,18 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
         }
         return None;
     };
+    if kind.of_tiles() {
+        let us = started.elapsed().as_micros() as u64;
+        TILE_HEAPS[0].fetch_add(1, Ordering::Relaxed);
+        TILE_HEAPS[1].fetch_add(us, Ordering::Relaxed);
+        TILE_HEAPS[2].fetch_max(us, Ordering::Relaxed);
+    }
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
     if kind.place() == crate::hostmem::Place::Card {
         crate::vramtrace::counted(size);
+        // Placed buffers have no priority of their own: the heap carries it (Jaxe, vodka-rdna).
+        crate::residency::critical_heap(&heap);
     }
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let span = if kind == Kind::Zeroed {
@@ -445,8 +518,8 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
         h.free.insert(at, len);
         pool.free += given;
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        let others_empty = || pool.heaps.iter().enumerate().filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty)).count();
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && others_empty() >= spares(KIND_OF[kind]) {
             let h = pool.heaps[heap].take();
             if let Some(h) = &h {
                 pool.less_free(h.size);
@@ -483,7 +556,9 @@ pub(crate) fn second() {
     if secs == 0 {
         return;
     }
-    if crate::cardmem::release_fast() {
+    let short = crate::cardmem::release_fast();
+    SHORT.store(short, Ordering::Relaxed);
+    if short {
         secs = 1;
     }
     let mut released = Vec::new();
@@ -506,7 +581,7 @@ pub(crate) fn second() {
     }
 }
 
-/// Releases every empty heap of the card's own memory ([`Kind::Card`], [`Kind::Brief`]) now, the
+/// Releases every empty heap of the card's own memory ([`Kind::Card`], [`Kind::Brief`], tiles') now, the
 /// spare of each kind too, and returns their bytes: for a card past its budget that stays there
 /// (`crate::cardmem` `pressure_trim`). A kind asking again makes a heap, as after a spare's idle
 /// seconds.
@@ -514,7 +589,7 @@ pub(crate) fn trim_empty() -> u64 {
     let mut released = Vec::new();
     {
         let mut pools = pools();
-        for kind in [Kind::Card as usize, Kind::Brief as usize] {
+        for kind in [Kind::Card, Kind::Brief, Kind::TilesFine, Kind::TilesWide].map(|k| k as usize) {
             let pool = &mut pools[kind];
             for i in 0..pool.heaps.len() {
                 if pool.heaps[i].as_ref().is_some_and(Heap::empty)
@@ -538,7 +613,7 @@ pub(crate) fn trim_empty() -> u64 {
 /// since the last line, the empty heaps, the largest free piece and the
 /// count of free pieces. Starts the next span of the least free.
 pub(crate) fn line() -> String {
-    const NAMES: [&str; KINDS] = ["card", "upload", "read-back", "shared", "zeroed", "card, brief"];
+    const NAMES: [&str; KINDS] = ["card", "upload", "read-back", "shared", "zeroed", "card, brief", "card, tiles of 64 KB", "card, wider tiles"];
     let mb = |b: u64| b >> 20;
     let mut pools = pools();
     let mut parts = Vec::new();
@@ -560,12 +635,25 @@ pub(crate) fn line() -> String {
                 largest >> 10,
             ));
         }
+        // What smaller heaps would have empty, with the pieces where they are.
+        let of_card = KIND_OF[kind].place() == crate::hostmem::Place::Card;
+        if of_card && let Some(part) = parts.last_mut().filter(|_| !heaps.is_empty()) {
+            let size = heap_size(KIND_OF[kind]);
+            for small in [2u64, 4, 8].into_iter().filter(|m| (m << 20) < size) {
+                let bytes: u64 = heaps.iter().map(|h| whole_windows(&h.free, small << 20)).sum();
+                part.push_str(&format!(", {} would be empty in heaps of {small} MB", mb(bytes)));
+            }
+        }
         pool.low = pool.free;
+    }
+    let [made, us, longest] = [0, 1, 2].map(|i| TILE_HEAPS[i].load(Ordering::Relaxed));
+    if made != 0 {
+        parts.push(format!("heaps of tiles made since the start {made}, {} ms in all, the longest {:.1} ms", us / 1000, longest as f64 / 1000.0));
     }
     parts.join("; ")
 }
 
-const KIND_OF: [Kind; KINDS] = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Zeroed, Kind::Brief];
+const KIND_OF: [Kind; KINDS] = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Zeroed, Kind::Brief, Kind::TilesFine, Kind::TilesWide];
 
 /// The piece a placed buffer lies in, given back when the host destroys the
 /// buffer: private data of the buffer, a minimal COM object (its first
@@ -737,7 +825,7 @@ const ZEROED_MOST: u64 = 512 << 10;
 #[track_caller]
 pub(crate) fn zeroed_buffer(device: &ID3D12Device, pool: crate::hostmem::Pool, size: u64) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > ZEROED_MOST || crate::residency::of(pool).is_some() || !zeroed_on(device) {
+    if len > ZEROED_MOST || crate::residency::of_pool(pool).is_some() || !zeroed_on(device) {
         return None;
     }
     let (heap, number, at, data) = take_mapped(device, Kind::Zeroed, len)?;
@@ -819,7 +907,19 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let kind = match tile_heap_size() {
+        Some(size) if kind == Kind::Card && len <= size => {
+            if len == STEP { Kind::TilesFine } else { Kind::TilesWide }
+        }
+        _ => kind,
+    };
+    // Where no heap of tiles can be made (the card is out of memory), the large heaps may still
+    // have a piece free: a tile not mapped is a missing model, one in a large heap is not.
+    let (kind, (heap, number, at)) = match take(device, kind, len) {
+        Some(piece) => (kind, piece),
+        None if kind.of_tiles() => (Kind::Card, take(device, Kind::Card, len)?),
+        None => return None,
+    };
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
 }

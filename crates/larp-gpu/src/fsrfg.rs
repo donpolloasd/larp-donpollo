@@ -822,6 +822,7 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
+        tracing::info!(total_mb = usage.total >> 20, aliasable_mb = usage.aliasable >> 20, "vram count: FSR frame generation memory");
         if host.is_some() {
             let shadow = crate::fgcar::shadow_on();
             if swapped.interpolation && (swapped.disocclusion || !wanted.car) {

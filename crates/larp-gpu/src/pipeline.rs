@@ -84,7 +84,7 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the bytes of their host code.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 // Containers are never let go; translated DXIL may be shed after warmup (shed_dxil).
 
@@ -129,10 +129,19 @@ fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
 /// pipelines reload DXIL on demand via `Shader::dxil_bytes` without re-pinning.
 /// Only sheds a slot whose reload probe returns the held bytes, so a shed
 /// entry is always persisted/reproducible from the shader cache.
+///
+/// Run on a thread of its own once the start's pipelines are made (`make`'s
+/// [`make::shed_after_warmup`]). Without a cache (it has served and kept
+/// nothing) a probe would be a translation: nothing is shed then, and the
+/// pass ends if entries turn out not to be there any more.
 pub(crate) fn shed_dxil() {
-    if !shed_dxil_enabled() {
+    /// Probes the cache did not have, before the pass ends.
+    const MOST_MISSED: u64 = 16;
+    if !shed_dxil_enabled() || crate::shader_cache::counts() == (0, 0) {
         return;
     }
+    let missed_before = crate::shader_cache::counts().1;
+    let began = std::time::Instant::now();
     let snapshot: Vec<Arc<Shader>> = {
         let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
@@ -140,6 +149,10 @@ pub(crate) fn shed_dxil() {
     let mut count = 0u64;
     let mut freed = 0u64;
     for s in &snapshot {
+        if crate::shader_cache::counts().1.saturating_sub(missed_before) > MOST_MISSED {
+            tracing::warn!("shader translations: entries of the shader cache are missing, the rest stays in memory");
+            break;
+        }
         for quad in [false, true] {
             if let Some(bytes) = s.shed_dxil_if_safe(quad) {
                 count += 1;
@@ -152,7 +165,7 @@ pub(crate) fn shed_dxil() {
         }
     }
     if count > 0 {
-        tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
+        tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), ms = began.elapsed().as_millis() as u64, "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
     }
 }
 /// The shared container for `bytes`.

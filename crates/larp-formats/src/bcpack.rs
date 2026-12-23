@@ -1839,7 +1839,7 @@ fn bc6<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+mod table_tests {
     use super::*;
 
     /// The BC7 dictionary as the console's decoder reads it: the word after

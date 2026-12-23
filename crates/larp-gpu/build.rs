@@ -69,6 +69,9 @@ fn main() {
         // Avoid MSVC 17.10+ constexpr std::mutex ABI break (0xc0000005 in MSVCP140.dll!_Mtx_lock
         // on machines with Visual C++ Redistributable < 14.40).
         .define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", None)
+        // The shim catches what its maps and lists throw where memory is short. Without this MSVC runs no
+        // destructor on the way: the lock of the heaps' counts stayed taken, and no texture was placed again.
+        .flag_if_supported("/EHsc")
         .include("d3d12ma")
         .file("d3d12ma/D3D12MemAlloc.cpp")
         .file("d3d12ma/shim.cpp")

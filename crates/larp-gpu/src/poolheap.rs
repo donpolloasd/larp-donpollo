@@ -707,9 +707,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // Tiles (module comment, "Tiled"): one heap of any resource, every tile
     // of a reserved texture mapped (3D textures need the third tier).
     let tier = options.TiledResourcesTier.0;
-    // (Measured on Windows NVIDIA only: AMD and Wine keep the placed layout
-    // until they are tried, CONTRIBUTING.md Rule 2.)
-    let tiled = alias_tiled() && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine();
+    // (Measured on Windows NVIDIA: AMD takes it only when asked, with the guards of
+    // [`guarded_may_share`]; Wine keeps the placed layout.)
+    let amd = host.is_amd();
+    let tiled = alias_tiled() && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && (!amd || amd_tiles_asked())
+        && !crate::host::on_wine();
+    let guard = tiled && amd;
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     // Each member's pages, in address order, each once.
@@ -793,6 +796,22 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
         total
     };
+    // AMD in tiles: which pairs may lie on one tile. `loose` keeps what would share without
+    // the guards, to log what they cost.
+    let loose = guard.then(|| shares.clone());
+    if guard {
+        AMD_TILES_LAID.store(true, Relaxed);
+        for i in 0..ones.len() {
+            for j in (i + 1)..ones.len() {
+                if shares[i][j] {
+                    let common = common_bytes(&ones[i], &ones[j]);
+                    let ok = guarded_may_share(amd_guard_level(), (&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common);
+                    shares[i][j] = ok;
+                    shares[j][i] = ok;
+                }
+            }
+        }
+    }
     let mut isolate_tiled: Vec<usize> = Vec::new();
     for i in 0..ones.len() {
         for j in (i + 1)..ones.len() {
@@ -804,7 +823,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 if incompatible_float_alias((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common) {
                     shares[i][j] = false;
                     shares[j][i] = false;
-                    if tiled {
+                    // (AMD's guards already part them, by `shares` alone.)
+                    if tiled && !guard {
                         // Detach the smaller member from shared guest page indices so
                         // `tile_layout` allocates tiles using `shares` and never maps
                         // it onto any tile occupied by its incompatible partner.
@@ -857,6 +877,37 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             .collect();
         let sizes: Vec<(u64, u64)> = ones.iter().map(|o| (o.size, o.alignment)).collect();
         let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
+        if let Some(loose) = &loose {
+            let (_, _, without) = tile_layout(&sizes, &whole, &pages_of, loose);
+            tracing::info!(
+                guarded_mb = (top * PAGE as u64) >> 20,
+                unguarded_mb = (without * PAGE as u64) >> 20,
+                level = amd_guard_level(),
+                "alias pool: tiles on AMD, the MB of the heap with the guards against artifacts and without them"
+            );
+            // What each level of guard would take, to choose one by.
+            let by_level = [1u8, 2, 3, 4].map(|level| {
+                let mut at = loose.clone();
+                for i in 0..ones.len() {
+                    for j in (i + 1)..ones.len() {
+                        if at[i][j] {
+                            let common = common_bytes(&ones[i], &ones[j]);
+                            let ok = guarded_may_share(level, (&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common);
+                            at[i][j] = ok;
+                            at[j][i] = ok;
+                        }
+                    }
+                }
+                (tile_layout(&sizes, &whole, &pages_of, &at).2 * PAGE as u64) >> 20
+            });
+            tracing::info!(
+                level1_reflections_mb = by_level[0],
+                level2_and_depth_mb = by_level[1],
+                level3_and_formats_mb = by_level[2],
+                level4_and_contained_mb = by_level[3],
+                "alias pool: tiles on AMD, the MB of the heap at each level of guard"
+            );
+        }
         let mut placed: Vec<(u64, u64, usize)> =
             (0..ones.len()).filter(|&i| whole[i]).map(|i| (offsets[i], offsets[i] + ones[i].size, i)).collect();
         for (i, map) in maps.into_iter().enumerate() {
@@ -1023,7 +1074,9 @@ fn tile_layout(
             over.entry(page).or_default().push(i);
         }
     }
-    let mut index: HashMap<[usize; 2], u32> = HashMap::new();
+    // The heap tile of each member's page: members over one page that do not share go to
+    // different tiles.
+    let mut index: HashMap<([usize; 2], usize), u32> = HashMap::new();
     let mut on: Vec<Vec<usize>> = Vec::new();
     let fits = |there: &[usize], i: usize| there.iter().all(|&j| j == i || shares[i][j]);
     // The whole members first, largest first, each at the lowest offset on
@@ -1040,10 +1093,14 @@ fn tile_layout(
         let takes = |at: usize| {
             (0..count).all(|k| {
                 let there = on.get(at + k).unwrap_or(&empty);
-                let fresh = pages.get(k).filter(|p| !index.contains_key(*p));
+                let fresh = pages.get(k).filter(|&&p| !index.contains_key(&(p, i)));
                 fits(there, i)
                     && fresh.is_none_or(|p| {
-                        over.get(p).unwrap_or(&empty).iter().all(|&m| !there.contains(&m) && fits(there, m))
+                        over.get(p)
+                            .unwrap_or(&empty)
+                            .iter()
+                            .filter(|&&m| !index.contains_key(&(*p, m)) && shares[i][m])
+                            .all(|&m| !there.contains(&m) && fits(there, m))
                     })
             })
         };
@@ -1057,10 +1114,15 @@ fn tile_layout(
         for k in 0..count {
             on[at + k].push(i);
             if let Some(&page) = pages.get(k)
-                && !index.contains_key(&page)
+                && !index.contains_key(&(page, i))
             {
-                index.insert(page, (at + k) as u32);
-                on[at + k].extend(over.get(&page).unwrap_or(&empty));
+                index.insert((page, i), (at + k) as u32);
+                for &m in over.get(&page).unwrap_or(&empty) {
+                    if !index.contains_key(&(page, m)) && !on[at + k].contains(&m) && fits(&on[at + k], m) {
+                        on[at + k].push(m);
+                        index.insert((page, m), (at + k) as u32);
+                    }
+                }
             }
         }
         offsets[i] = at as u64 * tile;
@@ -1068,25 +1130,37 @@ fn tile_layout(
     // Every other page, in the order of their names, on the first tile
     // whose members all share a page with every member over it (a whole
     // one's past its own pages, mostly), else on a new tile.
-    let mut rest: Vec<[usize; 2]> = over.keys().filter(|p| !index.contains_key(*p)).copied().collect();
+    let mut rest: Vec<[usize; 2]> =
+        over.iter().filter(|(p, m)| m.iter().any(|&m| !index.contains_key(&(**p, m)))).map(|(p, _)| *p).collect();
     rest.sort_unstable();
     let whole_tiles = on.len();
     for page in rest {
-        let members = &over[&page];
-        // (Never a tile a member over it is on already: two of its own
-        // tiles would be one.)
-        let at = (0..whole_tiles).find(|&t| members.iter().all(|&m| !on[t].contains(&m) && fits(&on[t], m)));
-        let at = at.unwrap_or_else(|| {
-            on.push(Vec::new());
-            on.len() - 1
-        });
-        index.insert(page, at as u32);
-        on[at].extend(members);
+        // The members still without a tile for it, in groups that all share.
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for &m in over[&page].iter().filter(|&&m| !index.contains_key(&(page, m))) {
+            match groups.iter_mut().find(|g| fits(g, m)) {
+                Some(g) => g.push(m),
+                None => groups.push(vec![m]),
+            }
+        }
+        for members in groups {
+            // (Never a tile a member over it is on already: two of its own
+            // tiles would be one.)
+            let at = (0..whole_tiles).find(|&t| members.iter().all(|&m| !on[t].contains(&m) && fits(&on[t], m)));
+            let at = at.unwrap_or_else(|| {
+                on.push(Vec::new());
+                on.len() - 1
+            });
+            for &m in &members {
+                index.insert((page, m), at as u32);
+            }
+            on[at].extend(members);
+        }
     }
     // The tiles of members in tiles over their pages.
     let mut maps: Vec<Option<Vec<u32>>> = vec![None; n];
     for i in (0..n).filter(|&i| !whole[i]) {
-        maps[i] = Some(pages_of[i].iter().take(tiles_of(i)).map(|p| index[p]).collect());
+        maps[i] = Some(pages_of[i].iter().take(tiles_of(i)).map(|p| index[&(*p, i)]).collect());
     }
     let takes = |on: &[Vec<usize>], t: usize, i: usize| on.get(t).is_none_or(|there| fits(there, i));
     for i in 0..n {
@@ -1212,6 +1286,85 @@ fn alias_tiled() -> bool {
         }
         on
     })
+}
+
+/// Whether AMD's tiles were asked for: by themselves on a card under 10 GB, else with
+/// `LARP_ALIAS_TILED=1` or a file `alias-tiles.txt` next to the program (`0` in it turns them
+/// off); never after a run with them lost the device (`alias-tiles.failed`, which
+/// [`device_lost`] writes; delete it to try again).
+fn amd_tiles_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let small = crate::host::host().is_some_and(|h| (1..10 << 30).contains(&h.adapter_memory()));
+        let word = beside("alias-tiles.txt").and_then(|p| std::fs::read_to_string(p).ok());
+        let refused = word.as_deref().is_some_and(|w| w.trim_start_matches('\u{feff}').trim() == "0");
+        let asked = !refused
+            && (small
+                || word.is_some()
+                || std::env::var_os("LARP_ALIAS_TILED").is_some_and(|v| v.to_str().map(str::trim) == Some("1")));
+        let failed = beside("alias-tiles.failed").is_some_and(|p| p.exists());
+        if asked {
+            tracing::info!(failed, "alias pool: tiles on AMD asked for (off where an earlier run with them lost the device)");
+        }
+        asked && !failed
+    })
+}
+
+fn beside(name: &str) -> Option<std::path::PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.join(name))
+}
+
+/// Whether this run laid the pool out in tiles on AMD.
+static AMD_TILES_LAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The device was lost: a run with AMD's tiles goes back to placed from the next start.
+pub(crate) fn device_lost() {
+    if AMD_TILES_LAID.load(Relaxed)
+        && let Some(path) = beside("alias-tiles.failed")
+    {
+        let _ = std::fs::write(path, "The device was lost with the alias pool in tiles. Delete this file to try again.\n");
+        tracing::error!("alias pool: the device was lost with tiles on AMD: the next start uses placed resources");
+    }
+}
+
+/// The level of the guards on AMD: the digit in `alias-tiles.txt` (1 to 4), else 2, the one
+/// played for hours on an RX 7600.
+fn amd_guard_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        beside("alias-tiles.txt")
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| t.trim_start_matches('\u{feff}').trim().parse::<u8>().ok())
+            .filter(|l| (1..=4).contains(l))
+            .unwrap_or(2)
+    })
+}
+
+/// Whether two members over one title page may lie on one tile on AMD. In tiles the whole 64 KiB
+/// is shared, past the bytes the title has in common (what [`allowed_overlap`] bounds placed),
+/// and AMD keeps compression by the resource. Buffers share. Level 1: R11G11B10 never shares with
+/// another format. Level 2: depth neither. Level 3: textures of different formats only where both
+/// are the very same range. Level 4: of one format only where one lies whole in the common bytes.
+fn guarded_may_share(
+    level: u8,
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: u64,
+) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+    let buffer = |d: &D3D12_RESOURCE_DESC| d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    if buffer(a) && buffer(b) {
+        return true;
+    }
+    if a.Format == b.Format && a.Dimension == b.Dimension {
+        return level < 4 || common >= bytes_a.min(bytes_b);
+    }
+    let depth = |d: &D3D12_RESOURCE_DESC| (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0;
+    let packed = |d: &D3D12_RESOURCE_DESC| d.Format == DXGI_FORMAT_R11G11B10_FLOAT;
+    if packed(a) || packed(b) || (level >= 2 && (depth(a) || depth(b))) {
+        return false;
+    }
+    level < 3 || (common >= bytes_a && common >= bytes_b)
 }
 
 /// Whether the alias pool's heaps are kept at `D3D12_RESIDENCY_PRIORITY_HIGH`

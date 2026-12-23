@@ -791,6 +791,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         } else {
             lists
         };
+        // Before any lock of a submission: the pass's maker may need one.
+        for host in lists.iter().flat_map(|&l| crate::list::host_lists_of(l)) {
+            crate::draw::heap_pass_settle(&host.heap_pass);
+        }
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
@@ -1084,6 +1088,11 @@ pub fn on_present(hook: fn()) {
 /// Frames presented so far ([`FRAMES`]).
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
+}
+
+/// [`presented`], for the crates above this one.
+pub fn frames_presented() -> u64 {
+    presented()
 }
 
 /// Shows the planes' first resources in our window, the later planes laid

@@ -387,9 +387,19 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// (`card_over`), the quarter is not waited for: the streaming pressure
 /// thins textures then.
 /// (LarpCity PR #5691: heap compaction.)
+///
+/// While the card recovers from a spill past its budget (`crate::cardmem::recovering`, after
+/// tequila `fe6452c`) it counts as past the target on any card, with two blocks of slack: back
+/// under the target the textures that left stranded heap space still spread over the heaps,
+/// and moving them together is what gives whole heaps back.
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
+    compaction_wanted_with(heaps, taken, block, card_over, crate::cardmem::recovering())
+}
+
+fn compaction_wanted_with(heaps: u64, taken: u64, block: u64, card_over: bool, recovering: bool) -> bool {
     let free = heaps.saturating_sub(taken);
-    block != 0 && free >= block * COMPACT_SLACK_BLOCKS && (card_over || free * 4 >= heaps)
+    let slack = if recovering { 2 } else { COMPACT_SLACK_BLOCKS };
+    block != 0 && free >= block * slack && (card_over || recovering || free * 4 >= heaps)
 }
 
 /// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)

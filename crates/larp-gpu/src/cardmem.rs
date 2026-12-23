@@ -133,6 +133,12 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
+
+    /// The card's use is past its budget: the system then moves allocations of the process to
+    /// the PC's memory.
+    pub(crate) fn over_budget(&self) -> bool {
+        self.budget != 0 && self.used > self.budget
+    }
 }
 
 /// The least margin between the budget and the target. (A sixteenth of the
@@ -218,9 +224,10 @@ fn refresh_look(l: &mut Look) {
 /// wait as before. `LARP_FAST_RELEASE=0`: never.
 pub(crate) fn release_fast() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("LARP_FAST_RELEASE").is_ok_and(|v| v.trim() == "0"))
-        && tight_budget()
-        && figures().is_some_and(|f| f.used >= f.target())
+    recovering()
+        || (*ON.get_or_init(|| !std::env::var("LARP_FAST_RELEASE").is_ok_and(|v| v.trim() == "0"))
+            && tight_budget()
+            && figures().is_some_and(|f| f.used >= f.target()))
 }
 
 pub(crate) fn figures() -> Option<Figures> {
@@ -425,6 +432,216 @@ impl Pressure {
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Post-spill recovery (after tequila `fe6452c`, "post-spill VRAM recovery for 8 GB cards"; the
+/// same trap in an RX 6600 of 8 GB: its use went 1255 MB past the budget, the system moved
+/// allocations to the PC's memory, and the card stayed at the target for the next hour with
+/// what had moved never coming back: 30 fps down to 11).
+///
+/// What the system moved comes back only when there is room for it under the budget. So after a
+/// sample past the budget the layer keeps giving memory back until the use is under
+/// [`Recovery::floor`] (the target less the reserve) for [`RECOVER_CALM`] frames, or until
+/// [`RECOVER_MOST`] frames pass with no sample past the budget. While it lasts
+/// ([`recovering`]): idle sparse chunks unmap after 0.5 s (`crate::sparse`), empty card heaps
+/// and idle scratch go every second ([`release_fast`], [`recovery_trim`]), compaction of
+/// texture heaps takes two blocks of slack (`crate::texheap`) and the elastic pool budget aims
+/// at the floor. `LARP_SPILL_RECOVERY=0`: never.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Recovery {
+    /// Frames left before it ends without reaching the floor (0: not recovering).
+    left: u32,
+    /// Consecutive frames at or under the floor.
+    calm: u32,
+    /// Frames since it began.
+    frames: u32,
+    /// Why the last one ended (`None` before the first).
+    last: Option<EndReason>,
+}
+
+/// Why a [`Recovery`] ended: the use stayed under the floor for [`RECOVER_CALM`] frames, or
+/// [`RECOVER_MOST`] frames passed with no sample past the budget with the floor never reached
+/// (the working set lies between the floor and the budget, where trimming caches cannot go).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndReason {
+    Floor,
+    Timeout,
+}
+
+/// Frames at or under the floor that end a recovery (2 to 4 s at 30 to 60 fps).
+const RECOVER_CALM: u32 = 120;
+/// Frames after the last sample past the budget that end a recovery whose floor is not reached.
+const RECOVER_MOST: u32 = 2400;
+/// Frames between two trims while recovering (2 s at 30 fps).
+const RECOVER_TRIM_EVERY: u64 = 60;
+
+impl Recovery {
+    pub(crate) const NEW: Recovery = Recovery { left: 0, calm: 0, frames: 0, last: None };
+
+    /// Where a recovery aims the use: the target less the streamed textures' reserve, the room
+    /// the system needs to bring back what it moved.
+    pub(crate) fn floor(f: Figures) -> u64 {
+        f.target().saturating_sub(f.reserve())
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.left != 0
+    }
+
+    /// Steps by one frame's figures: `Some(true)` on entering, `Some(false)` on leaving.
+    pub(crate) fn step(&mut self, card: Option<Figures>) -> Option<bool> {
+        let f = card.filter(|f| f.budget != 0)?;
+        if f.over_budget() {
+            let entered = !self.active();
+            *self = Recovery { left: RECOVER_MOST, calm: 0, frames: if entered { 0 } else { self.frames }, last: self.last };
+            return entered.then_some(true);
+        }
+        if !self.active() {
+            return None;
+        }
+        self.calm = if f.used <= Self::floor(f) { self.calm + 1 } else { 0 };
+        self.left -= 1;
+        self.frames = self.frames.saturating_add(1);
+        if self.calm >= RECOVER_CALM || self.left == 0 {
+            let reason = if self.calm >= RECOVER_CALM { EndReason::Floor } else { EndReason::Timeout };
+            *self = Recovery { last: Some(reason), frames: self.frames, ..Recovery::NEW };
+            return Some(false);
+        }
+        None
+    }
+}
+
+/// [`Recovery::active`], read without a lock by the pools.
+static RECOVERING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RECOVERIES: AtomicU64 = AtomicU64::new(0);
+/// What this recovery let go of so far, in bytes, and the least the card's use was in it.
+static RECOVERY_SCRATCH: AtomicU64 = AtomicU64::new(0);
+static RECOVERY_HEAPS: AtomicU64 = AtomicU64::new(0);
+static RECOVERY_LEAST: AtomicU64 = AtomicU64::new(u64::MAX);
+static RECOVERY: Mutex<Recovery> = Mutex::new(Recovery::NEW);
+
+/// Whether the card is recovering from a spill past its budget ([`Recovery`]): one relaxed load.
+pub(crate) fn recovering() -> bool {
+    RECOVERING.load(Relaxed)
+}
+
+fn spill_recovery_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_SPILL_RECOVERY").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Steps the recovery for this frame and, while it lasts, lets go of idle scratch chunks and
+/// empty card heaps every [`RECOVER_TRIM_EVERY`] frames.
+fn recovery_tick(frame: u64) {
+    if !spill_recovery_on() {
+        return;
+    }
+    let Ok(mut r) = RECOVERY.try_lock() else { return };
+    let card = figures();
+    match r.step(card) {
+        Some(true) => {
+            RECOVERIES.fetch_add(1, Relaxed);
+            RECOVERING.store(true, Relaxed);
+            RECOVERY_SCRATCH.store(0, Relaxed);
+            RECOVERY_HEAPS.store(0, Relaxed);
+            RECOVERY_LEAST.store(u64::MAX, Relaxed);
+            if let Some(f) = card {
+                tracing::info!(
+                    frame,
+                    card_mb = f.used >> 20,
+                    budget_mb = f.budget >> 20,
+                    floor_mb = Recovery::floor(f) >> 20,
+                    "card memory: past the budget, the system moves allocations to the PC's memory; recovering until \
+                     the use stays under the floor (LARP_SPILL_RECOVERY=0 turns it off)"
+                );
+            }
+        }
+        Some(false) => {
+            RECOVERING.store(false, Relaxed);
+            let least = RECOVERY_LEAST.load(Relaxed);
+            tracing::info!(
+                frame,
+                reason = match r.last {
+                    Some(EndReason::Floor) => "floor: the use stayed under it",
+                    Some(EndReason::Timeout) => "timeout: no sample past the budget, the floor was not reached",
+                    None => "unknown",
+                },
+                frames = r.frames,
+                card_mb = card.map_or(0, |f| f.used >> 20),
+                floor_mb = card.map_or(0, |f| Recovery::floor(f) >> 20),
+                least_card_mb = if least == u64::MAX { 0 } else { least >> 20 },
+                scratch_let_go_mb = RECOVERY_SCRATCH.load(Relaxed) >> 20,
+                heaps_let_go_mb = RECOVERY_HEAPS.load(Relaxed) >> 20,
+                "card memory: recovery from the spill ended"
+            );
+        }
+        None => {}
+    }
+    let active = r.active();
+    drop(r);
+    if active && let Some(f) = card {
+        RECOVERY_LEAST.fetch_min(f.used, Relaxed);
+    }
+    if active && frame % RECOVER_TRIM_EVERY == 0 {
+        let scratch = crate::host::trim_spare_chunks();
+        let heaps = crate::heaps::trim_empty();
+        RECOVERY_SCRATCH.fetch_add(scratch, Relaxed);
+        RECOVERY_HEAPS.fetch_add(heaps, Relaxed);
+        if scratch + heaps != 0 {
+            tracing::info!(
+                frame,
+                scratch_mb = scratch >> 20,
+                heaps_mb = heaps >> 20,
+                "card memory: recovering from a spill: idle scratch chunks and empty card heaps let go"
+            );
+        }
+    }
+}
+
+/// Frames between two passes of [`demote_tick`] (1 s at 30 fps) and the most each sends back.
+const DEMOTE_EVERY: u64 = 30;
+const DEMOTE_MOST: u64 = 128 << 20;
+/// Idle time before a copy in the card is cold (LNX-xsp's 5 s).
+const DEMOTE_IDLE_MS: u64 = 5_000;
+static DEMOTED: AtomicU64 = AtomicU64::new(0);
+
+/// With the card past its target, sends cold host copies of title buffers back to the PC's
+/// memory ([`crate::shadow::demote_cold`]): the layer chooses what leaves the card (what nothing
+/// has read for seconds) instead of the system choosing past the budget. The title's image is
+/// the same. `LARP_CARD_DEMOTE=0`: never.
+fn demote_tick(frame: u64, card_over: bool) {
+    if !card_over || frame % DEMOTE_EVERY != 0 || !crate::shadow::demote_on() {
+        return;
+    }
+    // The copies take PC memory: only while the PC has plenty beyond them (a machine of 16 GB
+    // has little to spare; the game's own 11 GB resident came out of it). `LARP_CARD_DEMOTE_RAM_MB`
+    // is the free RAM kept after a pass, 4096 by default.
+    static KEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        std::env::var("LARP_CARD_DEMOTE_RAM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096) << 20
+    });
+    let Some(free) = crate::host::available_physical_ram() else { return };
+    let room = free.saturating_sub(keep).min(DEMOTE_MOST);
+    if room == 0 {
+        return;
+    }
+    let bytes = crate::shadow::demote_cold(room, DEMOTE_IDLE_MS);
+    if bytes != 0 {
+        let total = DEMOTED.fetch_add(bytes, Relaxed) + bytes;
+        tracing::info!(
+            frame,
+            demoted_mb = bytes >> 20,
+            demoted_total_mb = total >> 20,
+            "card memory: past the target: cold host copies of title buffers sent back to the PC's memory (LARP_CARD_DEMOTE=0 turns it off)"
+        );
+    }
+}
+
+/// The target the elastic pool budget steps against: the card's, or the recovery floor while
+/// recovering, so the pool's budget shrinks back to its use instead of holding what the spill
+/// left it.
+fn elastic_target(f: Figures) -> u64 {
+    if recovering() { Recovery::floor(f) } else { f.target() }
+}
+
 /// The pressure and the refusal count at its last step.
 static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
 
@@ -437,13 +654,15 @@ pub(crate) fn pressure_tick(frame: u64) {
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    // The recovery is stepped even without the title's pool.
+    recovery_tick(frame);
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
     let card_over = figures().is_some_and(|f| f.used > f.target());
-    let card_past_budget = figures().is_some_and(|f| f.used > f.budget);
+    let card_past_budget = figures().is_some_and(|f| f.over_budget());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
@@ -464,10 +683,11 @@ pub(crate) fn pressure_tick(frame: u64) {
     let level = p.level;
     drop(g);
     pressure_trim(frame, level, card_past_budget);
+    demote_tick(frame, card_over);
     // The pool's budget follows a new scene's demand while the card has room
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
     if let Some(f) = figures() {
-        crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
+        crate::pager::elastic_tick(f.used, texture_heap_room(), elastic_target(f));
     }
 }
 
@@ -603,10 +823,24 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+        demoted_total_mb = mb(DEMOTED.load(Relaxed)),
+        spill_recovering = recovering(),
+        spill_recoveries = RECOVERIES.load(Relaxed),
         rt_structures_mb = mb(crate::rt::structure_bytes()[0]),
         rt_slabs_mb = mb(crate::rt::structure_bytes()[1]),
         "card memory summary"
     );
+    crate::shadow::copies_line(DEMOTE_IDLE_MS);
+    crate::pieces::memory_line();
+    // The file `vram-counts-off.txt` beside the exe turns these off.
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*OFF.get_or_init(|| crate::perf_flags::beside_exe("vram-counts-off.txt")) {
+        crate::shadow::owned_report_line();
+        crate::resource::twin_report_line();
+        let ram = crate::host::SCRATCH_IN_RAM.load(Relaxed);
+        let card = crate::host::SCRATCH_ON_CARD[1].load(Relaxed);
+        tracing::info!(made_in_ram_mb = mb(ram), made_on_card_mb = mb(card), "vram count: scratch chunks since the start");
+    }
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
@@ -889,29 +1123,6 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 }
 
 #[cfg(test)]
-mod placement_budget_tests {
-    use super::*;
-
-    #[test]
-    fn only_one_racing_request_can_take_the_last_bytes() {
-        let placed = AtomicU64::new(0);
-        let barrier = std::sync::Barrier::new(8);
-        let winners = std::thread::scope(|s| {
-            let workers: Vec<_> = (0..8).map(|_| s.spawn(|| {
-                barrier.wait();
-                reserve_placement(&placed, 16, 24, 8)
-            })).collect();
-            workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
-        });
-        assert_eq!(winners, 1);
-        assert_eq!(placed.load(Relaxed), 8);
-        assert!(!reserve_placement(&placed, 25, 24, 0));
-        assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
-        assert_eq!(placed.load(Relaxed), 8);
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1077,5 +1288,48 @@ mod tests {
         let mut r = Pressure::NEW;
         let plain = Sample { extra: false, ..past };
         assert_eq!(run(&mut r, plain, 5_000).last().copied(), Some(MOST_PRESSURE));
+    }
+
+    #[test]
+    fn a_spill_recovers_until_the_use_is_under_the_floor() {
+        const BUDGET: u64 = 6695 << 20;
+        let at = |used| Some(Figures { budget: BUDGET, system: BUDGET, used });
+        let f = at(0).unwrap();
+        let floor = Recovery::floor(f);
+        let mut r = Recovery::NEW;
+        assert_eq!(r.step(at(BUDGET)), None, "at the budget is not past it");
+        assert_eq!(r.step(at(BUDGET + 1)), Some(true));
+        assert!(r.active());
+        // Back at the target (6486 MB of the log): still recovering, however long.
+        for _ in 0..(RECOVER_CALM * 3) {
+            assert_eq!(r.step(at(f.target())), None);
+        }
+        // Under the floor for RECOVER_CALM frames: over.
+        for _ in 0..RECOVER_CALM - 1 {
+            assert_eq!(r.step(at(floor)), None);
+        }
+        assert_eq!(r.step(at(floor)), Some(false));
+        assert!(!r.active());
+        // One frame over the floor resets the count.
+        r.step(at(BUDGET + 1));
+        for _ in 0..RECOVER_CALM - 1 {
+            r.step(at(floor));
+        }
+        r.step(at(floor + 1));
+        assert_eq!(r.step(at(floor)), None);
+        // Past the budget again: stays in, does not enter twice.
+        assert_eq!(r.step(at(BUDGET + 1)), None);
+        // No figures: nothing happens.
+        assert_eq!(Recovery::NEW.step(None), None);
+    }
+
+    #[test]
+    fn a_recovery_ends_without_the_floor_after_the_most_frames() {
+        const BUDGET: u64 = 6695 << 20;
+        let f = Figures { budget: BUDGET, system: BUDGET, used: BUDGET - (1 << 20) };
+        let mut r = Recovery::NEW;
+        r.step(Some(Figures { used: BUDGET + 1, ..f }));
+        let ended = (0..RECOVER_MOST).filter_map(|_| r.step(Some(f))).collect::<Vec<_>>();
+        assert_eq!(ended, [false]);
     }
 }

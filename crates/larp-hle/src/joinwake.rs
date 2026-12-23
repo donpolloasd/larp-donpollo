@@ -24,6 +24,11 @@
 //!   (0x144da421f). Nothing is woken when nothing is queued.
 //! - `all`: ask for every worker of pools 0 and 1 (each sleeper signalled
 //!   once; a worker woken for nothing pops twice and sleeps again).
+//! - `auto` (Larp-Donpollo): 10 s with the wake of `1` and 10 s without take
+//!   turns (off, on, on, off), each pair of stretches says its frame times in
+//!   the log, and after twelve pairs in which the frame was over 34.5 ms the
+//!   one with the shorter frame stays for the session (no clear difference:
+//!   without, as the title).
 //! - `LARP_JOIN_WAKE_MS=<ms>`: the under/over mark of the counters (default
 //!   12, clamped 1-1000).
 //!
@@ -68,6 +73,8 @@ enum Mode {
     Report,
     Queued,
     All,
+    /// `Queued` in one stretch and `Report` in the next; the better one stays.
+    Auto,
 }
 
 impl Mode {
@@ -77,6 +84,7 @@ impl Mode {
             Mode::Report => "report",
             Mode::Queued => "1",
             Mode::All => "all",
+            Mode::Auto => "auto",
         }
     }
     fn wakes(self) -> bool {
@@ -95,9 +103,10 @@ fn requested() -> Mode {
         Some("report") => Mode::Report,
         Some("1") => Mode::Queued,
         Some("all") => Mode::All,
+        Some("auto") => Mode::Auto,
         Some(other) => {
             tracing::warn!(
-                "join wake (LARP_JOIN_WAKE={other}): not report, 1 or all; nothing placed"
+                "join wake (LARP_JOIN_WAKE={other}): not report, 1, all or auto; nothing placed"
             );
             Mode::Off
         }
@@ -195,10 +204,18 @@ const POOL_STRIDE: usize = 0x40;
 /// The world join's return address (call at 0x14067b774): the main thread.
 const MAIN_JOIN_RET: u64 = 0x0067_b779;
 
+/// Return addresses seen in the stacks of a sample (`larp_loader::sample_main_thread`):
+/// the wait in `TaskGraph_WaitAndReset`, a job worker's call of its job, and its sleep.
+const JOIN_WAIT_RET: usize = 0x0509_898d;
+const JOB_RET: usize = 0x0221_c29c;
+const IDLE_RET: usize = 0x0221_c3c2;
+
 // ---- state ----
 
 static MODE: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Under `auto`: this stretch wakes.
+static WAKE_NOW: AtomicBool = AtomicBool::new(false);
 static POOLS_OK: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
@@ -261,6 +278,8 @@ fn mode() -> Mode {
         1 => Mode::Report,
         2 => Mode::Queued,
         3 => Mode::All,
+        4 if WAKE_NOW.load(Relaxed) => Mode::Queued,
+        4 => Mode::Report,
         _ => Mode::Off,
     }
 }
@@ -374,6 +393,8 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
     if main == 0 {
         if ret_off == MAIN_JOIN_RET {
             MAIN_TID.store(tid, Relaxed);
+            let base = BASE.load(Relaxed);
+            larp_loader::sample_main_thread(tid, base + JOIN_WAIT_RET, base + JOB_RET, base + IDLE_RET);
         } else {
             if count != 0 && nodes != 0 {
                 C.before_main.fetch_add(1, Relaxed);
@@ -596,6 +617,7 @@ unsafe fn setup(base: usize, mut mode: Mode) -> bool {
             Mode::Report => 1,
             Mode::Queued => 2,
             Mode::All => 3,
+            Mode::Auto => 4,
             Mode::Off => 0,
         },
         Relaxed,
@@ -608,12 +630,19 @@ unsafe fn setup(base: usize, mut mode: Mode) -> bool {
         MARK_MS.load(Relaxed),
         match mode {
             Mode::Report => "report only: nothing is woken",
+            Mode::Auto => "stretches of 10 s with the wake of `1` and without take turns until twelve pairs of slow ones are measured; the better one stays",
             Mode::Queued =>
                 "at a join whose graph is not done, pools 0 and 1 ask the title's wake loop 0x144da4240 for min(busy + queued, workers), pool 0's excess to its linked pool (+0x28)",
             _ =>
                 "at a join whose graph is not done, every sleeping worker of pools 0 and 1 is signalled (the title's wake loop 0x144da4240)",
         }
     );
+    if mode == Mode::Auto {
+        let _ = std::thread::Builder::new().name("larp-join-compare".into()).spawn(|| {
+            below_normal();
+            let _ = std::panic::catch_unwind(compare);
+        });
+    }
     let _ = std::thread::Builder::new()
         .name("larp-join-wake".into())
         .spawn(|| {
@@ -634,6 +663,102 @@ unsafe fn setup(base: usize, mut mode: Mode) -> bool {
             }
         });
     true
+}
+
+/// Pairs of slow stretches `auto` measures before it stays with one side.
+const PAIRS: usize = 12;
+/// A frame this long or shorter is held by the 30 fps limit and says nothing.
+const HELD_MS: f64 = 34.5;
+
+/// One stretch of `auto`: ms per frame, ms of main-thread joins per frame and
+/// the share of the PC's processors the process used.
+#[derive(Clone, Copy)]
+struct Stretch {
+    frame: f64,
+    joins: f64,
+    cpu: f64,
+}
+
+/// The process's processor time so far, in 100 ns.
+fn process_time() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [made, ended, kernel, user] = &mut t;
+    // SAFETY: the pseudo handle of this process and four outputs of ours.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), made, ended, kernel, user) } == 0 {
+        return 0;
+    }
+    [t[2], t[3]].iter().map(|f| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime)).sum()
+}
+
+/// Ten seconds with the wake or without; the first second is left out. None
+/// outside the world (its joins do not happen there) and where frames of more
+/// than a tenth of a second on average came (loading, minimised).
+fn stretch(wake: bool) -> Option<Stretch> {
+    WAKE_NOW.store(wake, Relaxed);
+    std::thread::sleep(Duration::from_secs(1));
+    let (f0, j0, c0, t0) = (larp_gpu::queue::frames_presented(), C.ticks.load(Relaxed), process_time(), Instant::now());
+    std::thread::sleep(Duration::from_secs(9));
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let frames = larp_gpu::queue::frames_presented().wrapping_sub(f0);
+    let joins = C.ticks.load(Relaxed).wrapping_sub(j0) as f64 / ticks_ms() as f64;
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+    let cpu = process_time().saturating_sub(c0) as f64 / 10_000.0 / ms / cpus * 100.0;
+    in_world(frames, ms, joins).then(|| Stretch { frame: ms / frames as f64, joins: joins / frames as f64, cpu })
+}
+
+/// Whether a stretch of `ms` with these frames and `joins` ms in them counts.
+fn in_world(frames: u64, ms: f64, joins: f64) -> bool {
+    frames > 0 && ms / frames as f64 <= 100.0 && joins / frames as f64 >= 1.0
+}
+
+/// The middle one of the differences (with the wake minus without).
+fn middle(d: &[f64]) -> f64 {
+    let mut d = d.to_vec();
+    d.sort_by(f64::total_cmp);
+    match d.len() {
+        0 => 0.0,
+        n if n % 2 == 1 => d[n / 2],
+        n => (d[n / 2 - 1] + d[n / 2]) / 2.0,
+    }
+}
+
+/// Whether the wake stays: the middle difference is half a millisecond or
+/// more in its favour, and so are two thirds of the pairs.
+fn stays(d: &[f64]) -> bool {
+    middle(d) <= -0.5 && 3 * d.iter().filter(|&&x| x < 0.0).count() >= 2 * d.len()
+}
+
+/// `auto`: measures, then leaves [`WAKE_NOW`] at the better side.
+fn compare() {
+    let mut d: Vec<f64> = Vec::new();
+    let mut wake_first = false;
+    while d.len() < PAIRS {
+        let first = stretch(wake_first);
+        let second = stretch(!wake_first);
+        let (on, off) = if wake_first { (first, second) } else { (second, first) };
+        wake_first = !wake_first;
+        let (Some(on), Some(off)) = (on, off) else { continue };
+        if on.frame <= HELD_MS && off.frame <= HELD_MS {
+            continue;
+        }
+        d.push(on.frame - off.frame);
+        tracing::info!(
+            "join wake (auto) pair {}/{PAIRS}: with the wake {:.1} ms/frame, joins {:.1} ms, processors {:.0}%; without {:.1} ms/frame, \
+             joins {:.1} ms, processors {:.0}%",
+            d.len(), on.frame, on.joins, on.cpu, off.frame, off.joins, off.cpu
+        );
+    }
+    let wake = stays(&d);
+    WAKE_NOW.store(wake, Relaxed);
+    tracing::info!(
+        "join wake (auto) decided: {} for the rest of the session (middle difference {:+.2} ms/frame with the wake, shorter in {} of {} pairs)",
+        if wake { "the wake stays on" } else { "the wake stays off" },
+        middle(&d),
+        d.iter().filter(|&&x| x < 0.0).count(),
+        d.len()
+    );
 }
 
 const N: usize = 19;
@@ -759,7 +884,25 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::queued_from;
+    use super::{in_world, middle, queued_from, stays};
+
+    #[test]
+    fn menus_and_loading_are_not_measured() {
+        assert!(in_world(230, 9000.0, 4000.0));
+        assert!(!in_world(270, 9000.0, 0.0));
+        assert!(!in_world(54, 9000.0, 900.0));
+        assert!(!in_world(0, 9000.0, 0.0));
+    }
+
+    #[test]
+    fn the_wake_stays_only_when_most_pairs_are_shorter_by_half_a_millisecond() {
+        assert!(stays(&[-1.0, -2.0, -0.6]));
+        assert!(!stays(&[-0.2, -0.3, -0.1]));
+        assert!(!stays(&[-3.0, 1.0, 2.0]));
+        assert!(!stays(&[-9.0, -9.0, -9.0, -9.0, -9.0, 5.0, 5.0, 5.0, 5.0]));
+        assert!(!stays(&[]));
+        assert_eq!(middle(&[3.0, 1.0, 2.0, 4.0]), 2.5);
+    }
 
     #[test]
     fn queued_jobs_are_the_cursors_apart_and_a_torn_pair_counts_nothing() {

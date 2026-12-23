@@ -86,6 +86,40 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// extra half minute is memory the card's budget already counted while the
 /// chunk was mapped.
 const IDLE_US: u64 = 30_000_000;
+/// The idle time under pressure (after VODKA v0.7.7 `7132b81`, `sparse.rs`: 0.5 s at streaming
+/// pressure 3 or more, past the card's budget, or while the card recovers from a spill,
+/// `crate::cardmem::recovering`). Unmapping costs an `UpdateTileMappings` the copy queue waits
+/// for, so it stays [`IDLE_US`] without pressure. `LARP_SPARSE_PRESSURE_IDLE=0`: never shorter.
+const PRESSURE_IDLE_US: u64 = 500_000;
+
+/// The idle time now: [`PRESSURE_IDLE_US`] under pressure, 1 s on a card at its target
+/// (`crate::cardmem::release_fast`), else [`IDLE_US`]. The card's figures are looked at once
+/// per 50 ms, not per submission.
+fn idle_timeout_us() -> u64 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static UNTIL: AtomicU64 = AtomicU64::new(0);
+    static VALUE: AtomicU64 = AtomicU64::new(IDLE_US);
+    if !*ON.get_or_init(|| !std::env::var("LARP_SPARSE_PRESSURE_IDLE").is_ok_and(|v| v.trim() == "0")) {
+        return IDLE_US;
+    }
+    let now = crate::host::now_us();
+    if now < UNTIL.load(Ordering::Relaxed) {
+        return VALUE.load(Ordering::Relaxed);
+    }
+    let value = if crate::cardmem::recovering()
+        || crate::cardmem::pressure_level() >= 3
+        || crate::cardmem::figures().is_some_and(|f| f.over_budget())
+    {
+        PRESSURE_IDLE_US
+    } else if crate::cardmem::release_fast() {
+        1_000_000
+    } else {
+        IDLE_US
+    };
+    VALUE.store(value, Ordering::Relaxed);
+    UNTIL.store(now + 50_000, Ordering::Relaxed);
+    value
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -468,7 +502,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
             if let Some(&(front_at, _, _)) = idle.front() {
-                NEXT_IDLE_US.store(front_at.saturating_add(IDLE_US), Ordering::Release);
+                NEXT_IDLE_US.store(front_at, Ordering::Release);
             }
         } else {
             entry.chunks.remove(&c);
@@ -493,19 +527,24 @@ struct Op {
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     let urgent = URGENT.load(Ordering::Acquire);
-    let now = if urgent {
-        crate::host::now_us()
-    } else {
-        let next = NEXT_IDLE_US.load(Ordering::Acquire);
-        if next == u64::MAX {
+    // `NEXT_IDLE_US` is the start of the oldest idle interval: what it waits depends on the
+    // pressure of the moment, asked only once the oldest could be due under the shortest.
+    let idle_us = {
+        let oldest = NEXT_IDLE_US.load(Ordering::Acquire);
+        if !urgent && oldest == u64::MAX {
             return;
         }
         let now = crate::host::now_us();
-        if now < next {
+        if !urgent && now.saturating_sub(oldest) < PRESSURE_IDLE_US {
             return;
         }
-        now
+        let idle_us = idle_timeout_us();
+        if !urgent && now.saturating_sub(oldest) < idle_us {
+            return;
+        }
+        idle_us
     };
+    let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -535,7 +574,6 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        let idle_us = if crate::cardmem::release_fast() { 1_000_000 } else { IDLE_US };
         while let Some(&(at, id, c)) = idle.front() {
             if at + idle_us > now {
                 break;
@@ -572,7 +610,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
+            idle.front().map_or(u64::MAX, |&(at, _, _)| at),
             Ordering::Release,
         );
     }
@@ -695,6 +733,11 @@ pub(crate) struct Counts {
     /// Since the last report: chunks mapped, unmapped.
     pub(crate) maps: u64,
     pub(crate) unmaps: u64,
+}
+
+/// The bytes of memory mapped under `class`.
+pub(crate) fn held_bytes(class: Class) -> u64 {
+    HELD[class as usize].load(Ordering::Relaxed)
 }
 
 /// [`Counts`] of `class` (the report takes those since the last).

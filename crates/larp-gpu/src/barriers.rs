@@ -2395,7 +2395,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod twin_tests {
     use super::*;
 
     #[test]

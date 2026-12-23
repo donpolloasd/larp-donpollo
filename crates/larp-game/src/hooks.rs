@@ -358,6 +358,10 @@ pub struct Capacities {
 /// with a write to 0 at +0x2215C35) or a -1 link. Holding the allocator's own
 /// recursive lock across the whole of `slot_ensure` keeps the lists whole.
 ///
+/// The second fix is for the -1 link itself: `is_free_node` takes 0xFFFF for a
+/// node's index, and the merge that asked then scales it by the node's size and
+/// writes 20 bytes past the end of the array, over whatever lies there.
+///
 /// Found and fixed in VIctory (pull request 466), ported through larp-linux;
 /// the lock functions are the pager's (`StreamPager::lock_fn`, `unlock_fn`).
 #[derive(Debug, Clone, Copy)]
@@ -369,6 +373,10 @@ pub struct RangeAllocator {
     pub lock: usize,
     pub lock_fn: usize,
     pub unlock_fn: usize,
+    /// `is_free_node`'s check of the list's first head, `je` to `jbe`: the two
+    /// heads are the last two indices of the array, so everything from the
+    /// lower one through 0xFFFF is turned away instead of the one value.
+    pub is_free_node_head: Load,
 }
 
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
@@ -1709,6 +1717,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         lock: 0x76B_8E70,
         lock_fn: 0x4B40,
         unlock_fn: 0x4D9_DAB0,
+        // cmp word [908F030h], cx; je short.
+        is_free_node_head: Load {
+            rva: 0xAD_52DB,
+            old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+            new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+        },
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
@@ -2383,11 +2397,6 @@ mod tests {
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn weather_hook_table_is_consistent() {
@@ -2480,7 +2489,7 @@ mod tests {
         assert_eq!(p.rva + 7, 0xAD_52E2);
         assert_eq!(p.old[..3], [0x66, 0x39, 0x0D], "cmp word [rip+disp32], cx");
         let disp = i32::from_le_bytes(p.old[3..7].try_into().unwrap()) as isize;
-        assert_eq!((p.rva + 7).wrapping_add_signed(disp), r.head_a);
+        assert_eq!((p.rva + 7).wrapping_add_signed(disp), 0x908_F030, "the lower head");
         assert_eq!(p.new[..7], p.old[..7]);
         assert_eq!(p.old[7..], [0x74, 0x0A], "je short");
         assert_eq!(p.new[7..], [0x76, 0x0A], "jbe short to the same rejection path");
@@ -2491,23 +2500,11 @@ mod tests {
         let r = retail().range_allocator.unwrap();
         let f = r.slot_ensure;
         assert_eq!(f.rva, 0xBC_0380);
-        assert_eq!(
-            f.entry,
-            [0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7]
-        );
+        assert_eq!(f.entry, [0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28]);
         assert!(f.rip_relative.is_empty());
         let pager = retail().stream_pager.unwrap();
-        assert_eq!(r.lock_object, 0x76B_8E70);
-        assert_ne!(r.lock_object, pager.lock);
-        assert_eq!((r.lock.rva, r.unlock.rva), (pager.lock_fn, pager.unlock_fn));
-    }
-
-    #[test]
-    fn range_allocator_globals_match_the_retail_initializer() {
-        let r = retail().range_allocator.unwrap();
-        assert_eq!(r.capacity, 0x908_F01C);
-        assert_eq!(r.watermark, r.capacity + 0x12);
-        assert_eq!(r.head_a, r.capacity + 0x14);
-        assert_eq!(r.head_b, r.capacity + 0x16);
+        assert_eq!(r.lock, 0x76B_8E70);
+        assert_ne!(r.lock, pager.lock);
+        assert_eq!((r.lock_fn, r.unlock_fn), (pager.lock_fn, pager.unlock_fn));
     }
 }

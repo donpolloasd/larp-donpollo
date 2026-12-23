@@ -657,8 +657,24 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     S_OK
 }
 
-/// Reads the named blobs (all of them for `None`) of a container.
+/// [`read_named`], with a line in the log: a save the title says it could not load is told apart
+/// here (not read) from one it read and refused.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+    let read = read_named(c, names);
+    match &read {
+        Ok(blobs) => tracing::info!(
+            container = %c.name,
+            blobs = blobs.len(),
+            bytes = blobs.iter().map(|(_, data)| data.len()).sum::<usize>(),
+            "game save: read"
+        ),
+        Err(hr) => tracing::warn!(container = %c.name, result = format_args!("{hr:#x}"), "game save: not read"),
+    }
+    read
+}
+
+/// Reads the named blobs (all of them for `None`) of a container.
+fn read_named(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = settled();
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?

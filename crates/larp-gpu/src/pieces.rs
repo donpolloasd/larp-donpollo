@@ -135,24 +135,33 @@ const OWN: u64 = LARGE / 2;
 /// buffer holds.
 const CHUNK_BIG: u64 = 4 << 20;
 
-/// [`CHUNK_BIG`], or 2 MiB on a card of 8 GB or less: a piece holds the chunks it lies on, so
-/// smaller ones keep fewer idle bytes mapped (idea 26 of the 8 GB list), at more mappings.
-/// `LARP_GEOMETRY_CHUNK_MB` (2, 4) sets it. Decided once.
+/// [`CHUNK_BIG`], or 256 KiB on a card of 8 GB or less: a piece holds the chunks it lies on, so
+/// smaller ones keep fewer idle bytes mapped, at more mappings. Measured on an RX 7600 at 2 MiB:
+/// 964 MB mapped for 725 MB of live pieces (789 MB at 64 KiB).
+/// `LARP_GEOMETRY_CHUNK_KB` (256, 512, 1024, 2048, 4096) sets it. Decided once.
 fn chunk_bytes() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if let Some(&s) = SIZE.get() {
         return s;
     }
-    match std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().as_deref().map(str::trim) {
-        Some("2") => return *SIZE.get_or_init(|| 2 << 20),
-        Some("4") => return *SIZE.get_or_init(|| CHUNK_BIG),
-        _ => {}
+    if let Some(kb @ (256 | 512 | 1024 | 2048 | 4096)) =
+        std::env::var("LARP_GEOMETRY_CHUNK_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return *SIZE.get_or_init(|| kb << 10);
     }
     if crate::cardmem::figures().is_none() {
         return CHUNK_BIG;
     }
-    *SIZE.get_or_init(|| if crate::cardmem::small_card_fix(&SMALL, "LARP_GEOMETRY_CHUNK_SMALL") { 2 << 20 } else { CHUNK_BIG })
+    *SIZE.get_or_init(|| {
+        if crate::perf_flags::beside_exe("geometry-chunk-2mb.txt") {
+            2 << 20
+        } else if crate::cardmem::small_card_fix(&SMALL, "LARP_GEOMETRY_CHUNK_SMALL") {
+            256 << 10
+        } else {
+            CHUNK_BIG
+        }
+    })
 }
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
@@ -1398,6 +1407,36 @@ fn made_bind(bind: u16, kind: Kind, vtable: usize) {
 }
 
 /// The frame lines (diagnostics), with the range open.
+/// A measurement, at info: the geometry's memory mapped, and what the live pieces lie on.
+pub(crate) fn memory_line() {
+    let mapped = crate::sparse::held_bytes(crate::sparse::Class::Geometry);
+    let positions = crate::sparse::held_bytes(crate::sparse::Class::Positions);
+    const STEPS: [u64; 3] = [64 << 10, 1 << 20, 2 << 20];
+    let (live, on_steps) = state().as_ref().map_or((0, [0; 3]), |s| {
+        let (mut held, mut next) = ([0u64; 3], [0u64; 3]);
+        for (&address, p) in &s.pieces {
+            for (i, step) in STEPS.iter().enumerate() {
+                let first = (address / step).max(next[i]);
+                let end = (address + p.len).div_ceil(*step);
+                if end > first {
+                    held[i] += (end - first) * step;
+                    next[i] = end;
+                }
+            }
+        }
+        (s.pieces.values().map(|p| p.len).sum::<u64>(), held)
+    });
+    tracing::info!(
+        mapped_mb = mapped >> 20,
+        live_mb = live >> 20,
+        on_64k_mb = on_steps[0] >> 20,
+        on_1m_mb = on_steps[1] >> 20,
+        on_2m_mb = on_steps[2] >> 20,
+        positions_mapped_mb = positions >> 20,
+        "vram measure: geometry memory mapped, against what the live pieces lie on"
+    );
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
     if RANGE[1].load(Relaxed) == 0 {

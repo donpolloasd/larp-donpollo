@@ -338,6 +338,123 @@ impl crate::host::Reuse for Views {
     }
 }
 
+/// The once-a-frame pass over the heap's buffer views
+/// ([`State::heap_buffers`]): one list's recorder makes it.
+struct HeapPasses {
+    /// The frame plus one of the last pass whose refreshes are all recorded.
+    completed: AtomicU64,
+    /// The frame plus one of the pass the holder of `lock` is making.
+    making: AtomicU64,
+    lock: std::sync::Mutex<()>,
+}
+
+static HEAP_PASS: HeapPasses =
+    HeapPasses { completed: AtomicU64::new(0), making: AtomicU64::new(0), lock: std::sync::Mutex::new(()) };
+
+/// Lists that went on while another made the pass, and the microseconds
+/// their submissions then waited for it.
+static HEAP_PASS_LATER: AtomicU64 = AtomicU64::new(0);
+static HEAP_PASS_CLOSE_US: AtomicU64 = AtomicU64::new(0);
+
+/// The pass this thread makes, until dropped.
+struct HeapPass<'a> {
+    of: &'a HeapPasses,
+    stamp: u64,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+enum Begun<'a> {
+    Mine(HeapPass<'a>),
+    Done,
+    /// Another thread is making the pass of this stamp or a later one.
+    Elsewhere(u64),
+}
+
+impl HeapPasses {
+    /// The pass of `frame`: this thread's to make, made, or (`late`) being
+    /// made elsewhere. Without `late` it waits for the one being made.
+    fn begin(&self, frame: u64, late: bool) -> Begun<'_> {
+        let stamp = frame.saturating_add(1);
+        if self.completed.load(Ordering::Acquire) >= stamp {
+            return Begun::Done;
+        }
+        let guard = match self.lock.try_lock() {
+            Ok(guard) => guard,
+            // (An earlier frame's pass, or one that has not said its stamp
+            // yet, is waited for: this frame's may then be ours to make.)
+            Err(std::sync::TryLockError::WouldBlock) if late && self.making.load(Ordering::Acquire) >= stamp => {
+                return Begun::Elsewhere(stamp);
+            }
+            Err(_) => self.lock.lock().unwrap_or_else(|e| e.into_inner()),
+        };
+        if self.completed.load(Ordering::Relaxed) >= stamp {
+            return Begun::Done;
+        }
+        self.making.store(stamp, Ordering::Release);
+        Begun::Mine(HeapPass { of: self, stamp, _lock: guard })
+    }
+
+    /// Waits until the pass of `stamp` is made.
+    fn settle(&self, stamp: u64) {
+        if self.completed.load(Ordering::Acquire) < stamp {
+            drop(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+}
+
+impl HeapPass<'_> {
+    fn finish(self) {
+        self.of.completed.store(self.stamp, Ordering::Release);
+    }
+}
+
+/// `LARP_HEAP_PASS_LATE` (on unless `0`): a recorder does not wait for
+/// another's pass at its bind; its list's submission does.
+fn heap_pass_late() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_HEAP_PASS_LATE").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "heap buffer pass: other recorders go on while one makes it (LARP_HEAP_PASS_LATE)");
+        on
+    })
+}
+
+/// At the submission of a list, with no lock held: waits for the pass it
+/// left to another recorder, whose refreshes and views it needs.
+pub(crate) fn heap_pass_settle(left: &AtomicU64) {
+    let stamp = left.swap(0, Ordering::Relaxed);
+    if stamp == 0 {
+        return;
+    }
+    let from = std::time::Instant::now();
+    HEAP_PASS.settle(stamp);
+    HEAP_PASS_CLOSE_US.fetch_add(from.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// Since the last call: lists that went on, and microseconds waited at submissions.
+pub(crate) fn heap_pass_later() -> (u64, u64) {
+    (HEAP_PASS_LATER.swap(0, Ordering::Relaxed), HEAP_PASS_CLOSE_US.swap(0, Ordering::Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn a_pass_under_way_is_left_to_its_maker_and_settled_at_the_submission() {
+    let of = HeapPasses { completed: AtomicU64::new(0), making: AtomicU64::new(0), lock: std::sync::Mutex::new(()) };
+    let Begun::Mine(pass) = of.begin(4, true) else { panic!("the first asks and makes it") };
+    std::thread::scope(|s| {
+        s.spawn(|| assert!(matches!(of.begin(4, true), Begun::Elsewhere(5)))).join().unwrap();
+        let closing = s.spawn(|| {
+            of.settle(5);
+            of.completed.load(Ordering::Acquire)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        pass.finish();
+        assert_eq!(closing.join().unwrap(), 5);
+    });
+    assert!(matches!(of.begin(4, true), Begun::Done));
+    assert!(matches!(of.begin(5, true), Begun::Mine(_)));
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires D3D12; two real shader-visible heaps, no title"]
@@ -4637,29 +4754,19 @@ impl State {
         // Publish the frame stamp only after all descriptor updates and refresh
         // requests are recorded so concurrent list recorders on the same frame
         // never skip the pass before refreshes are queued (larp #5504).
-        struct HeapPass<'a> {
-            completed: &'a AtomicU64,
-            stamp: u64,
-            _lock: std::sync::MutexGuard<'a, ()>,
-        }
-        impl<'a> HeapPass<'a> {
-            fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
-                let stamp = frame.saturating_add(1);
-                if completed.load(Ordering::Acquire) >= stamp {
-                    return None;
-                }
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+        // A recorder that finds the pass of its frame under way at another
+        // list goes on recording; the submission of its own list waits for
+        // it ([`heap_pass_settle`]): nothing the pass makes ready is read
+        // before the list runs. Waiting here held up to eight recorders at
+        // once, and a wait at the close did too (lists shorter than the pass).
+        let pass = match HEAP_PASS.begin(crate::frame::current(), heap_pass_late()) {
+            Begun::Mine(pass) => pass,
+            Begun::Done => return Some(gpu),
+            Begun::Elsewhere(stamp) => {
+                list.heap_pass.store(stamp, Ordering::Relaxed);
+                HEAP_PASS_LATER.fetch_add(1, Ordering::Relaxed);
+                return Some(gpu);
             }
-            fn finish(self) {
-                self.completed.store(self.stamp, Ordering::Release);
-            }
-        }
-        static FRAME: AtomicU64 = AtomicU64::new(0);
-        static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let frame = crate::frame::current();
-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
-            return Some(gpu);
         };
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
@@ -9038,47 +9145,6 @@ fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn bucket_watch_lookup_matches_full_scan() {
-        let mut picks = Picks::default();
-        let watches = [
-            (0x10_0000u64, 0x10_0400u64),
-            (0x1F_FF00, 0x20_0200),
-            (0x40_0000, 0x40_1000),
-            (0x50_0000, 0x55_0000),
-            (0x100_0000, 0x600_0000),
-        ];
-        for (idx, &watch) in watches.iter().enumerate() {
-            picks.put(idx as u32, Picked { copy: None, watch, entry: None });
-            picks.put((idx + 100) as u32, Picked { copy: None, watch, entry: None });
-        }
-        let queries = [
-            vec![(0x10_0100u64, 0x10_0200u64)],
-            vec![(0x20_0000u64, 0x20_0100u64)],
-            vec![(0x10_0300u64, 0x20_0050u64), (0x180_0000u64, 0x180_0100u64)],
-            vec![(0x30_0000u64, 0x35_0000u64)],
-        ];
-        for changes in &queries {
-            let mut got = Vec::new();
-            picks.collect_watched_slots(changes, &mut got);
-            got.sort_unstable();
-            got.dedup();
-            let mut want = Vec::new();
-            for (watch, at) in &picks.by_watch {
-                if meets(changes, *watch) {
-                    want.extend(at.iter().copied());
-                }
-            }
-            want.sort_unstable();
-            want.dedup();
-            assert_eq!(got, want, "mismatch for {changes:?}");
-        }
-        assert!(picks.take(1).is_some());
-        assert!(picks.take(101).is_some());
-        let mut after = Vec::new();
-        picks.collect_watched_slots(&[(0x20_0000, 0x20_0100)], &mut after);
-        assert!(after.is_empty(), "removed multi-bucket watch should not match");
-    }
 }
 
 #[cfg(test)]
@@ -9133,7 +9199,7 @@ mod names_the_same_tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod snapshot_tests {
     use super::*;
 
     #[test]

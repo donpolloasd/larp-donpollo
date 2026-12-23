@@ -1204,7 +1204,7 @@ impl HostPipeline {
                         rules = %cs.rules_named(),
                         replaced = t.is_some_and(|t| t.replaced),
                         console_threads = ?t.and_then(|t| t.threads),
-                        dxil = %t.map_or_else(|| "none".to_owned(), |t| compute_summary(&t.host.dxil)),
+                        dxil = %dxils[0].as_deref().map_or_else(|| "none".to_owned(), compute_summary),
                         host_wave_lanes = larp_shader::emit::host_max_wave(),
                         root = %root_summary(&params),
                         "host pipeline: refused"

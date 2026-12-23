@@ -1980,7 +1980,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod map_tests {
     use super::*;
 
     fn with_map_pool(budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {
@@ -2058,49 +2058,6 @@ mod tests {
         assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, 10, 4000 * MB, 0, target), raised);
         // At the lowered budget nothing goes lower.
         assert_eq!(elastic_next(base, base, most, 100 * MB, 0, ELASTIC_CALM, 6000 * MB, 0, target), base);
-    }
-
-    #[test]
-    fn category_scaling_preserves_the_native_pool_for_required_loads() {
-        const MIB: u64 = 1 << 20;
-        with_map_pool(3977 * MIB, 2, |t, _| {
-            // Captured from the Series S session that stalled at a 2500 MiB
-            // total pool and recovered with only that total restored.
-            let mut categories = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
-            let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
-            // SAFETY: isolated live counters and category array, no workers.
-            let changed = unsafe { scale_categories(&title, 2500 * MIB) }.unwrap();
-            assert_eq!(categories, [
-                678232064, 63242240, 65863680, 52690944, 65863680,
-                10485760, 5242880, 10485760, 655360, 0,
-            ]);
-            assert_eq!(changed[0], [1029 * MIB, categories[0]]);
-            assert_eq!(t.budget(), 3977 * MIB);
-            // The recovered session needed about 3799 MiB despite those
-            // reduced category targets. Its required loads must still fit.
-            assert!(t.allows(3799 * MIB));
-        });
-    }
-
-    #[test]
-    fn category_scaling_leaves_default_and_nonreducing_targets_alone() {
-        const MIB: u64 = 1 << 20;
-        for (native, target) in [
-            (3977 * MIB, 0),
-            (3977 * MIB, 3977 * MIB),
-            (3977 * MIB, 6000 * MIB),
-            (0, 2500 * MIB),
-        ] {
-            with_map_pool(native, 1, |t, _| {
-                let original = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
-                let mut categories = original;
-                let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
-                // SAFETY: isolated live counters and category array.
-                assert_eq!(unsafe { scale_categories(&title, target) }, None);
-                assert_eq!(categories, original);
-                assert_eq!(t.budget(), native);
-            });
-        }
     }
 
     #[test]

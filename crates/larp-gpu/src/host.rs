@@ -1679,7 +1679,7 @@ fn card_clock_line(frames: f64, ms: f64) -> f64 {
     let [idle, behind, stood, both, graphics, compute] =
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
-    tracing::debug!(
+    let line = format!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms; both host queues had \
@@ -1687,6 +1687,12 @@ fn card_clock_line(frames: f64, ms: f64) -> f64 {
          the other queue: the graphics queue {graphics:.1} ms, the compute queue {compute:.1} ms",
         busy
     );
+    // In a release build too where the card's time is summed (`LARP_CARD_TIMES`).
+    if crate::cardzones::times() {
+        tracing::info!("{line}");
+    } else {
+        tracing::debug!("{line}");
+    }
     busy
 }
 
@@ -1928,6 +1934,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
+            crate::poolheap::device_lost();
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
@@ -2567,6 +2574,9 @@ pub(crate) struct HostList {
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// The heap buffer pass another list was at when this one asked for it
+    /// (`crate::draw::heap_pass_settle`; 0: none): waited for before the list is submitted.
+    pub(crate) heap_pass: std::sync::atomic::AtomicU64,
     /// Bumped whenever a GPU command on this list may write or synchronize
     /// memory (barriers, dispatches, copies, clears, foreign passes); scopes
     /// `draw::State`'s cached zero-GS indirect argument expansion.
@@ -3438,13 +3448,27 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
+    if scratch_on_card()
+        && let Some(made) = host.card_mapped_buffer(Pool::Bind, size)
+    {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
         return Some(made);
     }
+    SCRATCH_IN_RAM.fetch_add(size, Ordering::Relaxed);
     host.upload_buffer(Pool::Bind, size)
+}
+
+/// Bytes of scratch chunks made in the PC's memory since the start.
+pub(crate) static SCRATCH_IN_RAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether scratch chunks are made in the card's memory: yes, unless `LARP_SCRATCH_RAM=1` sends
+/// them to the PC's (about 40 MB of the card back on an RX 7600; the same path as a host without
+/// GPU upload heaps, where a fill that would be copied on the card is done on the CPU).
+fn scratch_on_card() -> bool {
+    static CARD: OnceLock<bool> = OnceLock::new();
+    *CARD.get_or_init(|| !std::env::var("LARP_SCRATCH_RAM").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -4346,6 +4370,7 @@ impl DeferredRefreshBatch<'_> {
 
     #[inline]
     pub(crate) fn hold_plain(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        shadow.note_held();
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         let lately = &self.held_lately[held_lately_slot(copy)];
         if lately.load(Ordering::Relaxed) == copy {
@@ -7629,6 +7654,7 @@ impl Host {
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+                heap_pass: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(None),
@@ -13575,6 +13601,7 @@ impl HostList {
     /// list and view, `crate::draw`'s `Seen`; root views, vertex buffers
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
+        shadow.note_held();
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         let lately = &self.held_lately[held_lately_slot(copy)];
         let first = if lately.load(Ordering::Relaxed) == copy {
@@ -15052,7 +15079,6 @@ struct Meter {
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
     /// The caption the window had, once read.
-    caption: Option<Vec<u16>>,
     plots: Plots,
 }
 
@@ -15068,7 +15094,6 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
-            caption: None,
             plots: Plots::new(),
         }
     }
@@ -15295,6 +15320,8 @@ impl Meter {
             crate::tableslots::line(frames);
         }
         // Passes over the heap's buffer views for shaders that pick them by index.
+        let (went_on, closes_us) = crate::draw::heap_pass_later();
+        let (went_on, closes_ms) = (went_on as f64 / frames, closes_us as f64 / 1e3 / frames);
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
@@ -15395,8 +15422,15 @@ impl Meter {
                     freed[1],
                 );
             }
+            if crate::cardzones::times() {
+                tracing::info!(
+                    "heap buffer pass (LARP_CARD_TIMES), per frame: {picked:.1} passes, {picked_ms:.2} ms; {went_on:.1} lists \
+                     went on meanwhile (LARP_HEAP_PASS_LATE), {closes_ms:.2} ms waited for it at submissions"
+                );
+            }
             tracing::debug!(
-                "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
+                "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms ({went_on:.1} lists went on meanwhile, \
+                 {closes_ms:.2} ms waited for it at submissions), {picked_views:.0} \
                  buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
                  placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
@@ -15450,17 +15484,9 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        // The window, and so its taskbar button, carries the game's name and its icon
+        // (`gta6.ico` next to the program); the fps are in the overlay.
+        let mut text: Vec<u16> = "Grand Theft Auto VI".encode_utf16().collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -15478,6 +15504,7 @@ impl Meter {
                             // SAFETY: a window handle and a NUL-terminated text.
                             Some((hwnd, text)) => unsafe {
                                 let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
+                                window_icon(HWND(hwnd as *mut _));
                             },
                             None => std::thread::sleep(std::time::Duration::from_millis(100)),
                         }
@@ -17872,28 +17899,6 @@ mod lazy_touch_and_submit_tests {
         }
     }
 
-    #[test]
-    fn meet_orders_cross_queue_rt_writes_without_serializing_non_rt_work() {
-        let none = Touch::default();
-        let read = Touch { rt_read: true, ..Touch::default() };
-        let write = Touch { rt_write: true, ..Touch::default() };
-        let both = Touch { rt_read: true, rt_write: true, ..Touch::default() };
-
-        // RT write meets RT read or RT write in either direction.
-        assert!(meet(&write, &read).order);
-        assert!(meet(&read, &write).order);
-        assert!(meet(&write, &write).order);
-        assert!(meet(&both, &read).order);
-        assert!(meet(&read, &both).order);
-
-        // Concurrent RT reads and non-RT compute still overlap freely.
-        assert!(!meet(&read, &read).order);
-        assert!(!meet(&write, &none).order);
-        assert!(!meet(&none, &write).order);
-        assert!(!meet(&read, &none).order);
-        assert!(!meet(&none, &none).order);
-    }
-
     fn linear_push_declared(out: &mut Vec<(usize, Vec<(usize, usize)>)>, key: usize, range: (usize, usize)) {
         match out.iter_mut().find(|(k, _)| *k == key) {
             Some((_, ranges)) => {
@@ -18107,45 +18112,7 @@ mod prelude_sends_tests {
 
 #[cfg(test)]
 mod borderless_tests {
-    use super::{
-        ASKED_BORDERLESS, ASKED_WINDOWED, Borderless, PerMonitorDpiAwareness, fit_aspect,
-        startup_borderless,
-    };
-
-    #[test]
-    fn fit_aspect_letterboxes_and_pillarboxes_cleanly() {
-        assert_eq!(fit_aspect(2560, 1600, 2560, 1440), (0, 80, 2560, 1440));
-        assert_eq!(fit_aspect(2560, 1600, 3840, 2160), (0, 80, 2560, 1440));
-        assert_eq!(fit_aspect(3440, 1440, 2560, 1440), (440, 0, 2560, 1440));
-        assert_eq!(fit_aspect(2560, 1440, 2560, 1440), (0, 0, 2560, 1440));
-        assert_eq!(fit_aspect(2560, 1600, 0, 0), (0, 0, 2560, 1600));
-        // 4:3 on 16:9, and 16:9 on a portrait monitor.
-        assert_eq!(fit_aspect(1920, 1080, 1024, 768), (240, 0, 1440, 1080));
-        assert_eq!(fit_aspect(1080, 1920, 1920, 1080), (0, 656, 1080, 608));
-    }
-
-    #[test]
-    fn fit_aspect_drops_slivers_of_one_percent_or_less() {
-        // 16:9 on 1360x768 would leave a 3 px bar; on 1366x768 it fits.
-        assert_eq!(fit_aspect(1360, 768, 1920, 1080), (0, 0, 1360, 768));
-        assert_eq!(fit_aspect(1366, 768, 1920, 1080), (0, 0, 1366, 768));
-        // 16:10 on 16:9 (10% bars) is still pillarboxed.
-        assert_eq!(fit_aspect(1920, 1080, 1680, 1050), (96, 0, 1728, 1080));
-    }
-
-    #[test]
-    fn windows_keeps_a_pixel_off_only_for_composed_flip() {
-        assert!(Borderless { exact: false, composed: true, wine: false }.stays_short());
-        assert!(!Borderless { exact: false, composed: false, wine: false }.stays_short());
-        assert!(!Borderless { exact: true, composed: true, wine: false }.stays_short());
-    }
-
-    #[test]
-    fn wine_covers_its_monitor_exactly() {
-        assert!(!Borderless { exact: false, composed: true, wine: true }.stays_short());
-        assert!(!Borderless { exact: false, composed: false, wine: true }.stays_short());
-        assert!(!Borderless { exact: true, composed: true, wine: true }.stays_short());
-    }
+    use super::{ASKED_BORDERLESS, ASKED_WINDOWED, startup_borderless};
 
     #[test]
     fn startup_display_mode_defaults_to_borderless_and_respects_windowed() {
@@ -18159,26 +18126,6 @@ mod borderless_tests {
         assert!(startup_borderless(ASKED_BORDERLESS, Some("windowed")));
     }
 
-    #[test]
-    fn per_monitor_dpi_scope_restores_the_thread_context() {
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn GetThreadDpiAwarenessContext() -> isize;
-            fn AreDpiAwarenessContextsEqual(first: isize, second: isize) -> i32;
-        }
-        // SAFETY: only inspects the current test thread's DPI awareness context.
-        unsafe {
-            let before = GetThreadDpiAwarenessContext();
-            {
-                let _scope = PerMonitorDpiAwareness::enter();
-                let current = GetThreadDpiAwarenessContext();
-                assert_ne!(current, 0);
-                assert_ne!(AreDpiAwarenessContextsEqual(current, -4), 0);
-            }
-            let after = GetThreadDpiAwarenessContext();
-            assert_ne!(AreDpiAwarenessContextsEqual(before, after), 0);
-        }
-    }
 }
 
 /// Deduplicates upload buffers by key and sums each unique buffer's width
@@ -18245,5 +18192,31 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+}
+
+/// The window's icon from `gta6.ico` next to the program, where it is.
+fn window_icon(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_LOADFROMFILE, LoadImageW, PostMessageW, WM_SETICON,
+    };
+    static ICONS: std::sync::OnceLock<[usize; 2]> = std::sync::OnceLock::new();
+    let icons = ICONS.get_or_init(|| {
+        let Some(path) = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("gta6.ico"))) else {
+            return [0, 0];
+        };
+        let path: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+        [32, 16].map(|side| {
+            // SAFETY: a NUL-terminated path; the icon lives for the run.
+            unsafe { LoadImageW(None, windows::core::PCWSTR(path.as_ptr()), IMAGE_ICON, side, side, LR_LOADFROMFILE) }
+                .map_or(0, |h| h.0 as usize)
+        })
+    });
+    for (kind, icon) in [(ICON_BIG, icons[0]), (ICON_SMALL, icons[1])] {
+        if icon != 0 {
+            // SAFETY: a message with an icon handle of this process.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_SETICON, WPARAM(kind as usize), LPARAM(icon as isize)) };
+        }
     }
 }

@@ -13,13 +13,13 @@ $here = Split-Path -Parent $bin
 
 $gameFile = Join-Path $here 'game-dir.txt'
 if (-not (Test-Path $gameFile)) { throw 'no game-dir.txt: run configure.cmd first' }
-$gameDir = (Get-Content $gameFile -TotalCount 1).Trim()
+$gameDir = (Get-Content $gameFile -TotalCount 1 -Encoding UTF8).Trim()
 $title = Join-Path $gameDir 'game_scarlett_master.exe'
 if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd again" }
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'max'; leave_out = 'none'; fg_hudless = 'on'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; bindings_only = 'off'; crowd_density = 'default'; traffic_density = 'default'; disk_reads = 'default'; decode_threads = 'default'; even_pacing = 'off'; lower_pool = 'off'; record_threads = 'default'; weather_fix = 'off'; hdd_mode = 'off' }
+$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'off'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'max'; leave_out = 'none'; fg_hudless = 'on'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; bindings_only = 'off'; crowd_density = 'default'; traffic_density = 'default'; disk_reads = 'default'; decode_threads = 'default'; even_pacing = 'off'; lower_pool = 'off'; record_threads = 'default'; weather_fix = 'off'; hdd_mode = 'off'; game_language = 'en-us' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -42,6 +42,7 @@ foreach ($k in 'disk_reads', 'decode_threads') {
     if ($opt[$k] -notmatch '^(default|[1-9]|[1-5][0-9]|6[0-4])$') { throw "${ini}: $k is default or a number from 1 to 64, not $($opt[$k])" }
 }
 if ($opt['record_threads'] -notin 'default', '5', '6', '7', '8') { throw "${ini}: record_threads is default, 5, 6, 7 or 8, not $($opt['record_threads'])" }
+if ($opt['game_language'] -notin 'auto', 'en-us', 'es-mx', 'es-es', 'pt-br', 'fr-fr', 'it-it', 'de-de') { throw "${ini}: game_language is auto, en-us, es-mx, es-es, pt-br, fr-fr, it-it or de-de, not $($opt['game_language'])" }
 if ($opt['weather_fix'] -notin 'off', 'on') { throw "${ini}: weather_fix is off or on, not $($opt['weather_fix'])" }
 if ($opt['lower_pool'] -notin 'off', 'on') { throw "${ini}: lower_pool is off or on, not $($opt['lower_pool'])" }
 if ($opt['even_pacing'] -notin 'off', 'on') { throw "${ini}: even_pacing is off or on, not $($opt['even_pacing'])" }
@@ -155,16 +156,22 @@ $xess = $opt['xess_fg'] -ne 'off' -and (Get-Xess)
 Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
 $env:LARP_CACHE_DIR = Join-Path $here 'cache'
 $env:LARP_DATA_DIR = Join-Path $here 'data'
-# (nuestro) No read ahead on the USB hard disk: its reads took the disk from the game's (2026-12-12). Remove this line on the NVMe.
-$env:LARP_READAHEAD = '0'
 # hdd_mode (the launcher sets it when the game's folder is on a hard drive): disk reads
 # that pile up while driving run above normal (LARP_DSTORAGE_BOOST, after VODKA v0.7.4).
-if ($opt['hdd_mode'] -eq 'on') { $env:LARP_DSTORAGE_BOOST = '1' } else { Remove-Item Env:LARP_DSTORAGE_BOOST -ErrorAction SilentlyContinue }
+# No read ahead there either: its reads take the disk from the game's.
+if ($opt['hdd_mode'] -eq 'on') { $env:LARP_DSTORAGE_BOOST = '1'; $env:LARP_READAHEAD = '0' } else { Remove-Item Env:LARP_DSTORAGE_BOOST -ErrorAction SilentlyContinue }
 # Larp-Donpollo: interruptor de la pagina Mods (mods\.no_mods = 1 apaga la carga de mods).
 $noMods = Join-Path (Split-Path -Parent $PSScriptRoot) 'mods\.no_mods'
 if ((Test-Path $noMods) -and ((Get-Content $noMods -Raw).Trim() -eq '1')) { $env:LARP_NO_MODS = '1' }
 # Freno de carga: baja las categorias del mundo cuando la placa pasa su limite y las vuelve a subir (borrar esta linea para apagarlo).
 $env:LARP_STREAM_AUTO = '1'
+# (nuestro) Interruptores por archivo en bin\: medidor de la placa, y escrituras directas a la placa (en prueba). Borrar el archivo lo apaga.
+if (Test-Path (Join-Path $PSScriptRoot 'card-times.txt')) { $env:LARP_CARD_TIMES = '1' }
+if (Test-Path (Join-Path $PSScriptRoot 'object-direct.txt')) { $env:LARP_OBJECT_DIRECT = '1' }
+if (Test-Path (Join-Path $PSScriptRoot 'heap-direct.txt')) { $env:LARP_HEAP_DIRECT = '1' }
+if (Test-Path (Join-Path $PSScriptRoot 'join-wake.txt')) { $env:LARP_JOIN_WAKE = 'report'; if (('' + (Get-Content (Join-Path $PSScriptRoot 'join-wake.txt') -TotalCount 1)).Trim() -in '1', 'auto') { $env:LARP_JOIN_WAKE = ('' + (Get-Content (Join-Path $PSScriptRoot 'join-wake.txt') -TotalCount 1)).Trim() } }
+if (Test-Path (Join-Path $PSScriptRoot 'heap-pass-espera.txt')) { $env:LARP_HEAP_PASS_LATE = '0' }
+if (Test-Path (Join-Path $PSScriptRoot 'cpu-sample.txt')) { $env:LARP_CPU_SAMPLE = (Join-Path (Split-Path -Parent $PSScriptRoot) ('logs\cpu-' + (Get-Date -Format 'MMdd-HHmm') + '.txt')) }
 $env:LARP_STREAM_FLOOR_MB = '1500'
 if ($opt['frame_rate'] -ne 'default') { $env:LARP_FRAME_RATE = $opt['frame_rate'] }
 $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
@@ -197,6 +204,8 @@ if ($opt['decode_threads'] -ne 'default') { $env:LARP_DSTORAGE_WORKERS = $opt['d
 if ($opt['even_pacing'] -eq 'on') { $env:LARP_EVEN_PACING = '1' }
 if ($opt['lower_pool'] -eq 'on') { $env:LARP_LOWER_POOL = '1' }
 if ($opt['weather_fix'] -eq 'on') { $env:LARP_WEATHER_FIX = '1' }
+# (nuestro) Idioma del juego: texto y subtítulos. auto = el de Windows.
+if ($opt['game_language'] -eq 'auto') { Remove-Item Env:LARP_GAME_LANGUAGE -ErrorAction SilentlyContinue } else { $p_ = $opt['game_language'].Split('-'); $env:LARP_GAME_LANGUAGE = $p_[0] + '-' + $p_[1].ToUpperInvariant() }
 if ($opt['record_threads'] -ne 'default') { $env:LARP_SUBRENDER_WORKERS = $opt['record_threads'] }
 if ($opt['antilag2'] -eq 'on') { $env:LARP_ANTILAG2 = '1' }
 if ($opt['antilag2'] -eq 'off') { $env:LARP_ANTILAG2 = '0' }

@@ -2184,7 +2184,15 @@ const COMPACT_MOST_TEXTURES: usize = 48;
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
-const COMPACT_MOST_REFUSED: u32 = 4;
+/// Each is of another heap: a texture that finds no room keeps its heap, so
+/// the others in that heap are left where they are.
+const COMPACT_MOST_REFUSED: usize = 8;
+/// Frames without a look after one that moved nothing for want of room. The
+/// look goes over every handle with the streaming's lock held, and the next
+/// frame has the same room.
+const COMPACT_REST: u64 = 8;
+/// The frame the next look may be made in.
+static COMPACT_NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
@@ -2232,6 +2240,9 @@ fn check_compaction() {
         std::env::var("LARP_COMPACT_TEXTURES")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
     });
+    if crate::frame::current() < COMPACT_NEXT.load(Relaxed) {
+        return;
+    }
     let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
     let Some(card_over) = compaction_pressure(figures, always) else { return };
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
@@ -2312,15 +2323,19 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         .map(|(_, g)| g)
         .collect();
     order.sort_by_key(|g| g.rank);
-    let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
+    let (mut moved, mut bytes) = (0usize, 0u64);
+    let mut refused: Vec<usize> = Vec::new();
     for g in order {
-        if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
+        if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused.len() >= COMPACT_MOST_REFUSED {
             break;
+        }
+        if refused.contains(&g.rank) {
+            continue;
         }
         let Some(old) = g.hosted.made() else { continue };
         let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
         let Some((texture, size)) = crate::texheap::relocate(host, old) else {
-            refused += 1;
+            refused.push(g.rank);
             COMPACTED[3].fetch_add(1, Relaxed);
             continue;
         };
@@ -2339,6 +2354,9 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         }
         moved += 1;
         bytes += size;
+    }
+    if moved == 0 && !refused.is_empty() {
+        COMPACT_NEXT.store(frame + COMPACT_REST, Relaxed);
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);

@@ -132,6 +132,13 @@ const POOL_MB: u64 = 512;
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
 const POOL_CHUNK: u64 = 1 << 20;
 
+/// [`POOL_CHUNK`], or 256 KiB on a card of 8 GB or less (fewer idle bytes mapped, more
+/// mappings). `positions-chunk-1mb.txt` next to the exe keeps [`POOL_CHUNK`].
+fn pool_chunk() -> u64 {
+    let small = crate::host::host().is_some_and(|h| h.adapter_memory() <= (8 << 30) + (512 << 20));
+    if small && !crate::perf_flags::beside_exe("positions-chunk-1mb.txt") { 256 << 10 } else { POOL_CHUNK }
+}
+
 /// A chunk of a block of the title's structure memory where it is a reserved buffer: one tile
 /// (where the title's allocators put a structure in a block was not read).
 const BLOCK_CHUNK: u64 = 64 << 10;
@@ -371,7 +378,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let sparse = if off() {
         None
     } else {
-        Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions)
+        Sparse::new(size, pool_chunk(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions)
     };
     let pool = match &sparse {
         Some(s) => {

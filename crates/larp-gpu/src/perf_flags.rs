@@ -179,3 +179,9 @@ pub(crate) fn geometry_whole() -> bool {
 
 /// The card memory, in bytes, from which [`geometry_whole`] is worth it: 16 GiB.
 pub(crate) const GEOMETRY_WHOLE_VRAM: u64 = 16 << 30;
+
+/// Whether a file of this name lies next to the exe: the launcher clears every `LARP_*`
+/// variable, so these are the switches its user has.
+pub(crate) fn beside_exe(name: &str) -> bool {
+    std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join(name))).is_some_and(|p| p.exists())
+}

@@ -54,7 +54,7 @@ fn heap_bytes() -> u64 {
         if card != 0 && card < (10 << 30) { 4 << 20 } else { HEAP }
     })
 }
-/// The largest copy placed: one heap holds 16 of them at least.
+/// The largest copy placed: one heap holds 16 of them, or 4 at the size of a card under 10 GB.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
@@ -315,9 +315,9 @@ mod tests {
 
     #[test]
     fn a_copy_that_does_not_fit_asks_for_a_new_heap() {
-        assert_eq!(fit(HEAP - ALIGN, ALIGN), Some((HEAP - ALIGN, HEAP)));
-        assert_eq!(fit(HEAP - ALIGN, ALIGN + 1), None);
-        assert_eq!(fit(HEAP, 1), None);
+        assert_eq!(fit(heap_bytes() - ALIGN, ALIGN), Some((heap_bytes() - ALIGN, heap_bytes())));
+        assert_eq!(fit(heap_bytes() - ALIGN, ALIGN + 1), None);
+        assert_eq!(fit(heap_bytes(), 1), None);
         assert_eq!(fit(u64::MAX - 1, ALIGN), None);
     }
 
@@ -339,13 +339,13 @@ mod tests {
         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
         assert_eq!(
             (c.live.load(Relaxed), c.kept.load(Relaxed)),
-            (3 * ALIGN, HEAP)
+            (3 * ALIGN, heap_bytes())
         );
         assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
         drop((a, b));
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
-        assert_eq!(c.kept.load(Relaxed), HEAP);
+        assert_eq!(c.kept.load(Relaxed), heap_bytes());
         slabs.now = None;
         assert_eq!(c.kept.load(Relaxed), 0);
     }
@@ -379,7 +379,7 @@ mod tests {
             let (live, kept) = (c.live.load(Relaxed), c.kept.load(Relaxed));
             most = most.max(live);
             assert!(
-                kept <= 2 * most + SLACK + HEAP,
+                kept <= 2 * most + SLACK + heap_bytes(),
                 "kept {kept} most alive {most} at {n}"
             );
         }
@@ -430,11 +430,11 @@ mod tests {
         assert_eq!((a.0, b.0), (1, 1));
         // Fill the rest of the first slab, then verify no new slab is created.
         let mut rest = Vec::new();
-        for _ in 0..((HEAP / LARGEST) - 2) {
+        for _ in 0..((heap_bytes() / LARGEST) - 2) {
             rest.push(slabs.place_with(LARGEST, false, TIGHT_SLACK, || unreachable!()).unwrap());
         }
         assert!(slabs.place_with(LARGEST, false, TIGHT_SLACK, || unreachable!()).is_none());
-        assert_eq!(c.kept.load(Relaxed), HEAP);
+        assert_eq!(c.kept.load(Relaxed), heap_bytes());
         drop((a, b, rest));
         assert_eq!(c.kept.load(Relaxed), 0);
     }

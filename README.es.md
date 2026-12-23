@@ -48,12 +48,15 @@ Larp-Donpollo **junta las mejores ideas de varios proyectos de la comunidad** en
   - Las estructuras de ray tracing de abajo (BLAS) se arman en modo de memoria mínima (Kelvaroq). `LARP_RT_MIN_MEMORY=0` lo apaga.
   - El traductor de shaders que se espera al enviar sube de prioridad, y el exe se compila con `codegen-units = 1` (VODKA 0.7.7).
   - En la PC de prueba, el pico de VRAM bajó de 8,04 a 7,07 GB contra la 1.2.0, y las copias más el Bind bajaron unos 130 MB más.
-  - 1.2.3: bloques de las estructuras de ray tracing y trozos de geometría de 2 MB en vez de 4 en placas de 8 GB o menos, para que uno con una sola pieza adentro retenga menos (`LARP_RT_SLAB_MB`, `LARP_GEOMETRY_CHUNK_MB`; con 4 vuelve el tamaño anterior). Con la presión de streaming al máximo y la placa pasada de su presupuesto, se sueltan los bloques de scratch ociosos y los heaps vacíos (`LARP_PRESSURE_TRIM=0` lo apaga). `LARP_PRESSURE_EXTRA=1` agrega un nivel más duro que también afina las texturas cercanas; está apagado porque dejaba el juego injugable. El log ahora anota los bytes de las estructuras de ray tracing.
+  - 1.2.3: bloques de las estructuras de ray tracing y trozos de geometría de 2 MB en vez de 4 en placas de 8 GB o menos, para que uno con una sola pieza adentro retenga menos (con `LARP_RT_SLAB_MB=4` vuelve el tamaño anterior de los bloques). Con la presión de streaming al máximo y la placa pasada de su presupuesto, se sueltan los bloques de scratch ociosos y los heaps vacíos (`LARP_PRESSURE_TRIM=0` lo apaga). `LARP_PRESSURE_EXTRA=1` agrega un nivel más duro que también afina las texturas cercanas; está apagado porque dejaba el juego injugable. El log ahora anota los bytes de las estructuras de ray tracing.
+  - 1.2.4: geometría y datos de ray tracing en heaps chicos de 4 MB, trozos de geometría de 256 KB en placas de 8 GB o menos (`LARP_GEOMETRY_CHUNK_KB`; reemplaza a `LARP_GEOMETRY_CHUNK_MB`), y el alias pool (render targets) en tiles compartidos en placas AMD de menos de 10 GB. Después de pasarse del presupuesto, el port sigue devolviendo memoria hasta que haya lugar (`LARP_SPILL_RECOVERY=0` lo apaga), y las copias que nadie leyó en 5 s pasan a la RAM (`LARP_CARD_DEMOTE=0`). Probado solo en una RX 7600.
+  - **Para apagar lo nuevo de la 1.2.4**, creá en `bin\` un archivo de texto con solo un `0` adentro: `alias-tiles.txt` para los tiles compartidos (también se apagan solos después de un crash de GPU; borrá `bin\alias-tiles.failed` para volver a probar), `cajas-tiles.txt` para los heaps chicos.
 - **El launcher muestra cuánta VRAM usan tus otros programas** (pestaña de diagnóstico), para explicar picos.
 - **Los bloques de copias dejan de crecer con la placa llena** (1.2.1): VODKA 0.7.7 los deja crecer, pero el espacio que se libera dentro de un bloque no se vuelve a usar, y jugando quedaban unos 440 MB muertos en una placa de 8 GB. Con el presupuesto justo, las copias chicas van a los bloques empaquetados, que se liberan junto con sus copias.
 - **Copias de memoria en la placa limitadas** a una décima parte del presupuesto en placas de menos de 10 GB (`LARP_COPY_CARD_MB`). Arregla el cierre `0x887A0005` cuando la VRAM se pasa del presupuesto.
 - **Si la placa se pasa del presupuesto, la presión de streaming sube hasta el máximo** y vuelve a bajar sola cuando hay lugar.
-- **Lectura anticipada de disco** por ruta y por bloques (`LARP_READAHEAD`, `LARP_READAHEAD_GB`).
+- **Lectura anticipada de disco** por ruta y por bloques (`LARP_READAHEAD`, `LARP_READAHEAD_GB`); apagada en modo HDD.
+- **Problema conocido:** abrir el mapa a veces puede trabar el juego en una pantalla azul; guardá antes de abrirlo.
 - **Protección de lecturas nulas** en la máquina de scripts (`LARP_SCRIPT_NULL_GUARD`).
 - **Larp-Donpollo Launcher:** un launcher propio en inglés y español (*Configuration → Idioma / Language*), en la carpeta [`launcher-donpollo/`](launcher-donpollo/). Desde la 1.2 muestra la intro de Rockstar (antes se salteaba y quedaba la pantalla negra) y activa solo el modo HDD cuando la carpeta del juego está en un disco rígido. Desde la 1.2.1 avisa cuando sale una versión nueva (ese aviso antes nunca se ejecutaba).
 - **Presets de VRAM en el launcher: 8, 12 y 16 GB.** En *Automático* (por defecto) el launcher lee la memoria de tu placa antes de jugar y elige el que corresponde. El preset cambia consola (S o X), detalle de texturas, iluminación global, reflejos, modo de FSR y memoria de streaming. El ray tracing y el frame generation quedan prendidos. Las placas de más de 8 GB no quedan atadas a los límites de 8 GB: el tope de copias y la ubicación más ajustada solo se aplican por debajo de 10 GB.
@@ -80,7 +83,9 @@ Larp-Donpollo **junta las mejores ideas de varios proyectos de la comunidad** en
 | Peor momento | 22 |
 | **En pantalla con Frame Generation 2x** | **~60** |
 
-En la versión nueva, la VRAM promedió entre 6,4 y 6,7 GB según la escena, con un pico de 7,07 GB en una partida de 25 minutos con persecuciones y tiroteos.
+En la 1.2.4, el uso de VRAM más alto registrado en una sesión de unos 30 minutos fue de 6.548 MB, con 6.964 MB disponibles, y manejando por el centro unos 8 minutos se mantuvo en el tope de 30 fps o cerca.
+
+En la 1.2.2, la VRAM promedió entre 6,4 y 6,7 GB según la escena, con un pico de 7,07 GB en una partida de 25 minutos con persecuciones y tiroteos.
 
 ### Ajustes usados
 

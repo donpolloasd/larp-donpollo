@@ -172,6 +172,7 @@ foreach ($p in ([ordered]@{
     'Hechos por nosotros' = 'Made by us'
     'Hacer copia' = 'Make a copy'
     'Copia guardada en ' = 'Copy saved in '
+    'No se pudo hacer la copia: ' = 'The copy could not be made: '
     'Ver copias' = 'View copies'
     'Copia de partidas' = 'Save backup'
     'Idea de Save to Anything: guarda tus partidas antes de probar un mod. Para volver, copiá una copia sobre saves.' = 'Idea from Save to Anything: back up your saves before trying a mod. To go back, copy a backup over saves.'
@@ -218,6 +219,10 @@ foreach ($p in ([ordered]@{
     'Acerca de' = 'About'
     'Versión de larp' = 'larp version'
     'Idioma' = 'Language'
+    'Idioma del juego' = 'Game language'
+    'Texto y subtítulos del juego. Auto usa el idioma de Windows. Se aplica al arrancar.' = 'The game''s text and subtitles. Auto uses the Windows language. Applies at start.'
+    'Español (Latinoamérica)' = 'Spanish (Latin America)'
+    'Español (España)' = 'Spanish (Spain)'
     'Idioma del launcher. Se reabre para aplicarlo.' = 'Launcher language. It reopens to apply it.'
     'fps del juego' = 'game fps'
     ' con frame generation 2x' = ' with frame generation 2x'
@@ -263,12 +268,20 @@ function Get-IniValue([string]$path, [string]$key, [string]$def = $null) {
     $def
 }
 function Set-IniValue([string]$path, [string]$key, $value, [string]$section = $null) {
+    if (-not (Test-Path -LiteralPath $path)) {
+        # Todavía no existe (settings.ini antes de la primera partida): sin esto el ajuste se perdía.
+        if ($null -eq $value) { return }
+        New-Item -ItemType Directory -Force (Split-Path -Parent $path) | Out-Null
+        $cab = if ($section) { "[$section]`r`n" } else { '' }
+        Write-Text $path @{ Text = "$cab$key = $value`r`n"; Bom = $false }
+        return
+    }
     $t = Read-Text $path
     $nl = if ($t.Text.Contains("`r`n")) { "`r`n" } else { "`n" }
     $k = [regex]::Escape($key)
     $rx = [regex]"(?m)^\s*$k\s*=[^\r\n]*(\r?\n)?"
     if ($null -eq $value) { $t.Text = $rx.Replace($t.Text, '', 1) }
-    elseif ($rx.IsMatch($t.Text)) { $t.Text = ([regex]"(?m)^(\s*$k\s*=\s*)[^\r\n]*").Replace($t.Text, "`${1}$value", 1) }
+    elseif ($rx.IsMatch($t.Text)) { $t.Text = ([regex]"(?m)^([ \t]*$k[ \t]*=[ \t]*)[^\r\n]*").Replace($t.Text, ('${1}' + "$value".Replace('$', '$$')), 1) }
     elseif ($section -and $t.Text -match "(?m)^\[$([regex]::Escape($section))\][^\r\n]*\r?\n") {
         $i = $t.Text.IndexOf($Matches[0]) + $Matches[0].Length
         $t.Text = $t.Text.Insert($i, "$key = $value$nl")
@@ -988,7 +1001,9 @@ function Show-Page([string]$name) {
                 } else {
                     $ctl = New-Object Windows.Controls.TextBox
                     $ctl.Text = $o.Value; $ctl.Width = 220
-                    $ctl.Add_LostFocus({ param($s, $e) & $onSet $s.Text.Trim() }.GetNewClosure())
+                    $ultimo = @{ v = $o.Value }
+                    # Vacío no es un valor: launch.ps1 lo rechaza y el juego no abre. Vuelve el que estaba.
+                    $ctl.Add_LostFocus({ param($s, $e) $v = $s.Text.Trim(); if (-not $v) { $s.Text = $ultimo.v } elseif ($v -ne $ultimo.v) { $ultimo.v = $v; & $onSet $v } }.GetNewClosure())
                 }
                 Add-Row $k $o.Help $ctl -Below
             }
@@ -1084,9 +1099,9 @@ function Show-Page([string]$name) {
             $resCopia = New-Text '' 12 $R['TintaSuave']
             $copiar = & $mkBtn (T 'Hacer copia') {
                 New-Item -ItemType Directory -Force $Copias | Out-Null
-                $dst = Join-Path $Copias (Get-Date -Format 'yyyy-MM-dd_HH-mm')
-                Copy-Item $Saves $dst -Recurse -Force
-                $resCopia.Text = (T 'Copia guardada en ') + $dst
+                $dst = Join-Path $Copias (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss')
+                try { Copy-Item -LiteralPath $Saves $dst -Recurse -Force -ErrorAction Stop; $resCopia.Text = (T 'Copia guardada en ') + $dst }
+                catch { $resCopia.Text = (T 'No se pudo hacer la copia: ') + $_.Exception.Message }
             }.GetNewClosure()
             $sp = New-Object Windows.Controls.StackPanel; $sp.Orientation = 'Horizontal'
             [void]$sp.Children.Add($copiar)
@@ -1131,6 +1146,7 @@ function Show-Page([string]$name) {
             $tb.Add_LostFocus({ param($s, $e) & $apply $s.Text }.GetNewClosure())
             Add-Row (T 'Carpeta del juego') (T 'El volcado de Xbox de GTA VI.') $sp -Below
             Add-Row (T 'Consola') (T 'Series S pide menos a la PC; Series X tiene más detalle y memoria.') (New-Choice @(@('s', 'Series S'), @('x', 'Series X')) (Get-Consola) { param($v) Set-Content -Path $ConsoleFile -Value $v -NoNewline; Update-Estado; Show-Saved })
+            Add-Row (T 'Idioma del juego') (T 'Texto y subtítulos del juego. Auto usa el idioma de Windows. Se aplica al arrancar.') (New-Choice @(@('en-us', 'English'), @('es-mx', (T 'Español (Latinoamérica)')), @('es-es', (T 'Español (España)')), @('auto', 'Auto')) (Opt 'game_language' 'en-us') { param($v) SetOpt 'game_language' $v })
             Add-Header (T 'Carpetas')
             $mk = { param($t, $p) $b = New-Object Windows.Controls.Button; $b.Style = $R['Boton']; $b.Content = $t; $b.Add_Click({ if (-not (Test-Path $p)) { New-Item -ItemType Directory -Force $p | Out-Null }; Start-Process explorer.exe $p }.GetNewClosure()); $b }
             Add-Row (T 'Fondos del launcher') (T 'Poné fotos .jpg o .png acá y se alternan en el inicio.') (& $mk (T 'Abrir') $Fondos)
@@ -1231,7 +1247,7 @@ function Update-Estado {
     $ui.ConsolaChip.Text = "Xbox Series $cons"
     $script:cmd = if ($cons -eq 'X') { 'series-x.cmd' } else { 'series-s.cmd' }
 }
-$ui.Version.Text = try { "$(& (Join-Path $PSScriptRoot 'larp.exe') --version 2>$null)" } catch { 'larp' }
+$ui.Version.Text = try { "$(& (Join-Path $PSScriptRoot 'larp.exe') --version 2>$null)" -replace '^larp ', 'Larp-Donpollo ' } catch { 'Larp-Donpollo' }
 Update-Estado
 $s = Get-LastSession
 $ui.Sesion.Text = if (-not $s) { (T 'Todavía no hay partidas registradas.') }

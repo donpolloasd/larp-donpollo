@@ -378,12 +378,11 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
-    /// Diagnostics: `colour` and `plane` were handed out for an unordered
+    /// `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
     /// twin through. For the memory line ([`census`]): twins made with
-    /// their depth texture that nothing ever asked for.
-    #[cfg(feature = "diagnostics")]
+    /// their depth texture that nothing ever asked for ([`twin_report_line`]).
     asked: [std::sync::atomic::AtomicBool; 2],
 }
 
@@ -413,7 +412,6 @@ pub(crate) fn twin_resource<'a>(
         return None;
     }
     let (_, twin) = hosted(this, true)?;
-    #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -432,7 +430,6 @@ pub(crate) fn twin_plane_resource<'a>(
     }
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
-    #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
         twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -573,13 +570,47 @@ fn twin_texture(
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
-    Some(std::sync::Arc::new(Twin {
+    let twin = std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         plane,
-        #[cfg(feature = "diagnostics")]
         asked: Default::default(),
-    }))
+    });
+    TWIN_LIST.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::downgrade(&twin));
+    Some(twin)
+}
+
+/// The twins made, for [`twin_report_line`].
+static TWIN_LIST: std::sync::Mutex<Vec<std::sync::Weak<Twin>>> = std::sync::Mutex::new(Vec::new());
+
+/// In every build: what the depth textures' twins take, and of that the twins nothing has asked
+/// for since they were made.
+pub(crate) fn twin_report_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let twins: Vec<std::sync::Arc<Twin>> = {
+        let Ok(mut list) = TWIN_LIST.try_lock() else { return };
+        list.retain(|w| w.strong_count() > 0);
+        list.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    let (mut bytes, mut never_n, mut never_bytes) = (0u64, 0u64, 0u64);
+    for t in &twins {
+        let plane = t.plane.as_ref().map_or(0, |p| p.bytes);
+        // SAFETY: a plain query of a live resource.
+        let through = t.through.as_ref().map_or(0, |b| unsafe { b.GetDesc() }.Width.next_multiple_of(1 << 16));
+        let all = t.colour.bytes + plane + through;
+        bytes += all;
+        if !t.asked[0].load(Relaxed) && !t.asked[1].load(Relaxed) {
+            never_n += 1;
+            never_bytes += all;
+        }
+    }
+    tracing::info!(
+        twins = twins.len(),
+        twins_mb = bytes >> 20,
+        never_asked_n = never_n,
+        never_asked_mb = never_bytes >> 20,
+        "vram count: depth textures' colour twins"
+    );
 }
 
 /// The typeless format of a format's family (itself if it has none).

@@ -931,7 +931,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod postfx_tests {
     use super::*;
 
     #[test]

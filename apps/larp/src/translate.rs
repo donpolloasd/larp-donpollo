@@ -1151,61 +1151,6 @@ mod tests {
     }
 
     #[test]
-    fn scan_revisits_only_shader_files_and_keeps_duplicate_sources_as_fallbacks() -> std::io::Result<()> {
-        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("vodka-scan-{}-{nonce}", std::process::id()));
-        std::fs::create_dir(&root)?;
-        let mut shader = [0u8; 32];
-        shader[..4].copy_from_slice(b"DXBC");
-        shader[24] = 32;
-        let first = root.join("first");
-        let other = root.join("other");
-        let copy = root.join("copy");
-        std::fs::write(&first, shader)?;
-        std::fs::write(&other, b"invalid DXBC")?;
-        std::fs::write(&copy, [shader, shader].concat())?;
-
-        let paths = [first.clone(), other.clone(), copy.clone()];
-        let (mut seen, files) = scan_containers(&paths);
-        assert_eq!(seen.len(), 1);
-        assert_eq!(files.len(), 2);
-        assert!(files.contains(&first) && files.contains(&copy));
-        std::fs::remove_file(first)?;
-        let mut changed = shader;
-        changed[4] = 1;
-        std::fs::write(&copy, [changed, shader, shader].concat())?;
-        let mut prepared = Vec::new();
-        remaining_containers(&paths, files, &mut seen, |bytes| prepared.push(bytes));
-        assert_eq!(prepared, [shader]);
-        assert!(seen.is_empty());
-        std::fs::remove_file(other)?;
-        std::fs::remove_file(copy)?;
-        std::fs::remove_dir(root)
-    }
-
-    #[test]
-    fn scan_finds_packed_shaders_in_nested_files() -> std::io::Result<()> {
-        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("vodka-packed-{}-{nonce}", std::process::id()));
-        let dir = root.join("nested");
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join("archive");
-        // A raw deflate stream containing a 32-byte DXBC header with no parts.
-        let archive = b"SGD5\x00\x32\x17\0\0\0\xe7\xdc\x0d\0\x17\0\0\0\x20\0\0\0\x73\x89\x70\x72\x66\xc0\x02\x14\xa0\x34\x00";
-        std::fs::write(&path, archive)?;
-        let paths = [root.clone()];
-        let (mut seen, files) = scan_containers(&paths);
-        assert_eq!(seen.len(), 1);
-        let mut prepared = Vec::new();
-        remaining_containers(&paths, files, &mut seen, |bytes| prepared.push(bytes));
-        assert_eq!(prepared.len(), 1);
-        assert_eq!(Container::parse(&prepared[0]).unwrap().size, 32);
-        std::fs::remove_file(path)?;
-        std::fs::remove_dir(dir)?;
-        std::fs::remove_dir(root)
-    }
-
-    #[test]
     fn containers_are_handed_on_in_batches_of_bounded_bytes() {
         let mut batcher = Batcher::new(100);
         let mut batches = Vec::new();

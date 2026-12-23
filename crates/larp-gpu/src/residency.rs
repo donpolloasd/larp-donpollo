@@ -12,7 +12,9 @@
 //! title's texture objects, the fed graphics heap, binding's scratch and
 //! tables, and what frame generation and sharpening make. Everything else
 //! (streamed textures, geometry, host copies of title memory, ray tracing)
-//! keeps the default, normal. Diagnostics' memory is given low priority.
+//! keeps the default, normal, except by type ([`types_on`]): ray tracing's committed buffers and the
+//! card's heaps of placed buffers are critical and the host copies of title memory elevated.
+//! Diagnostics' memory is given low priority.
 //! A priority is set once, where the object is counted
 //! (`crate::hostmem::committed`, `crate::hostmem::heap`), and only for
 //! objects in the card's memory: objects that own their memory (heaps and
@@ -38,10 +40,36 @@ use crate::hostmem::{Place, Pool};
 const HIGH: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY_HIGH;
 /// The priority of memory the game can do without.
 const LOW: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY_LOW;
+/// Critical, by type (Jaxe `residency.rs`, as vodka-rdna `bdfbcd7` and larp-more-better `rt.rs`
+/// take it): the card's heaps of placed buffers and the ray tracing's committed buffers. The
+/// system moves these last. `MAXIMUM`, the top of the system's own five levels.
+const CRITICAL: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY_MAXIMUM;
+/// Elevated, by type (vodka-rdna `copyheaps.rs`): the host copies of title memory, above normal
+/// and under [`HIGH`].
+const ELEVATED: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY(0x9800_0000_u32 as i32);
+
+/// Whether the by-type priorities ([`CRITICAL`], [`ELEVATED`]) are set: `LARP_RESIDENCY_TYPES=0`
+/// leaves those objects at normal, as before. Past the budget the system moved the textures
+/// first and then, among the rest, whatever it chose (an RX 6600's geometry, copies and ray
+/// tracing, of which the log of a 2 h 15 min run fell from 30 to 11 fps).
+fn types_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_RESIDENCY_TYPES", "residency priorities by type: card buffer heaps and ray tracing critical, copies elevated")
+}
 
 /// The priority of `pool`'s memory in the card, or `None` for the default
 /// (normal, no call).
 pub(crate) fn of(pool: Pool) -> Option<D3D12_RESIDENCY_PRIORITY> {
+    match pool {
+        Pool::RayTracing if types_on() => Some(CRITICAL),
+        Pool::Copies if types_on() => Some(ELEVATED),
+        _ => of_pool(pool),
+    }
+}
+
+/// The priority the pool has apart from the types ([`of`]): what `heaps::zeroed_buffer` goes
+/// by, since it places only buffers that need no object of their own.
+pub(crate) fn of_pool(pool: Pool) -> Option<D3D12_RESIDENCY_PRIORITY> {
     match pool {
         Pool::AliasPool | Pool::Textures | Pool::FedHeap | Pool::Bind | Pool::FrameGen | Pool::Sharpen => Some(HIGH),
         Pool::Diagnostics => Some(LOW),
@@ -52,6 +80,26 @@ pub(crate) fn of(pool: Pool) -> Option<D3D12_RESIDENCY_PRIORITY> {
         | Pool::RayTracing
         | Pool::Upload
         | Pool::ReadBack => None,
+    }
+}
+
+/// Gives a heap of placed buffers in the card's memory ([`crate::heaps`]) [`CRITICAL`] priority,
+/// as vodka-rdna's `buffer_heap` does: placed buffers cannot have one of their own.
+pub(crate) fn critical_heap(heap: &ID3D12Heap) {
+    if !on() || !types_on() {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let (Ok(device), Ok(pageable)) = (host.device.cast::<ID3D12Device1>(), heap.cast::<ID3D12Pageable>()) else {
+        failed(Pool::Geometry, "no ID3D12Device1 or not a pageable object");
+        return;
+    };
+    // SAFETY: one live heap of this device and its priority.
+    match unsafe { device.SetResidencyPriority(1, &Some(pageable), &CRITICAL) } {
+        Ok(()) => {
+            SET.fetch_add(1, Relaxed);
+        }
+        Err(e) => failed(Pool::Geometry, &e.to_string()),
     }
 }
 
@@ -117,6 +165,8 @@ mod tests {
     fn every_frame_pools_are_high_and_the_rest_default() {
         for pool in crate::hostmem::POOLS {
             let want = match pool {
+                Pool::RayTracing => Some(CRITICAL),
+                Pool::Copies => Some(ELEVATED),
                 Pool::AliasPool | Pool::Textures | Pool::FedHeap | Pool::Bind | Pool::FrameGen | Pool::Sharpen => {
                     Some(D3D12_RESIDENCY_PRIORITY_HIGH)
                 }
@@ -131,5 +181,9 @@ mod tests {
     fn high_stays_below_maximum() {
         assert!(HIGH.0 < D3D12_RESIDENCY_PRIORITY_MAXIMUM.0);
         assert!(LOW.0 < D3D12_RESIDENCY_PRIORITY_NORMAL.0);
+        // The system reads them as unsigned.
+        let u = |p: D3D12_RESIDENCY_PRIORITY| p.0 as u32;
+        assert!(u(D3D12_RESIDENCY_PRIORITY_NORMAL) < u(ELEVATED) && u(ELEVATED) < u(HIGH));
+        assert!(u(HIGH) < u(CRITICAL));
     }
 }

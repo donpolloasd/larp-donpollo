@@ -1877,6 +1877,27 @@ fn finished(p: &Pending) {
     }
 }
 
+/// How long nothing waits to be made, with the hold over, before [`shed_after_warmup`].
+const WARM_FOR: Duration = Duration::from_secs(5);
+
+/// The start's pipelines are made: the translations' host code goes out of memory
+/// ([`super::shed_dxil`]; about 1 GB of it stayed for the whole run). Each entry is read back
+/// from the shader cache first, so on a thread of its own in Windows' background mode (lowest
+/// processor and disk priority), beside the title at its menu.
+fn shed_after_warmup() {
+    let spawned = std::thread::Builder::new().name("larp-shed-dxil".into()).spawn(|| {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        }
+        super::shed_dxil();
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "shader translations: no thread to let go of their host code, it stays in memory");
+    }
+}
+
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty (while the title is held, and
@@ -1898,6 +1919,9 @@ fn progress() {
         let mut shown: Option<(u64, u64)> = None;
         // After a `drawn` hold: when it ended, and all that was finished then.
         let mut background: Option<(Instant, u64)> = None;
+        // Since when nothing is waiting with the hold over ([`shed_after_warmup`]); `None` for
+        // good once that was started.
+        let mut warm = Some(None::<Instant>);
         // All that was finished when one was last made, and when that was ([`HOLD_STUCK`]).
         let mut still = (FINISHED.load(Ordering::Relaxed), Instant::now());
         loop {
@@ -1939,6 +1963,14 @@ fn progress() {
             }
             if STUCK.load(Ordering::Relaxed) {
                 continue;
+            }
+            if let Some(since) = &mut warm {
+                if all_waiting != 0 || HOLD.load(Ordering::Relaxed) || !LISTED_QUEUED.load(Ordering::Relaxed) {
+                    *since = None;
+                } else if since.get_or_insert_with(Instant::now).elapsed() >= WARM_FOR {
+                    warm = None;
+                    shed_after_warmup();
+                }
             }
             if let Some((since, from)) = background
                 && WAITING.load(Ordering::Relaxed) == 0
@@ -2449,6 +2481,9 @@ fn workers() -> bool {
                             slot.store(h.0 as usize, Ordering::Relaxed);
                         }
                     }
+                    // Its blobs wait for room in the writers' queue: one dropped is
+                    // compiled again by the next run.
+                    super::blobs::waits_for_room();
                     // Lower still for the rest after a `drawn` hold, beside
                     // the title's world ([`hold_drawn`]); `None` once a title
                     // thread raised it ([`WORKER_RAISED`]).
@@ -2830,8 +2865,11 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             container: Vec::new(),
+            builder_spilled: OnceLock::new(),
             translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))

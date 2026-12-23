@@ -4,10 +4,11 @@
 //!
 //! Each traced call ([`scope`]) reads the system's count of the process's use
 //! of the card's own memory (`QueryVideoMemoryInfo`, local segment group)
-//! before and after itself and adds the difference to its site. Traced calls
-//! run one at a time while the switch is on (a lock), so that two threads'
-//! creations do not count into each other; a traced call inside another on
-//! the same thread counts into the outer one. What grows outside every traced
+//! before and after itself and adds the difference to its site. One call is
+//! traced at a time, so that two threads' creations do not count into each
+//! other; a call made while another is being traced is not waited for: it runs
+//! untraced and is counted as skipped, so the trace never holds a thread up. A
+//! traced call inside another on the same thread counts into the outer one. What grows outside every traced
 //! call (command lists recording into their allocators, the driver's own
 //! work, the title's pages) is the difference between the whole change and
 //! the sites' sum. Every 30 seconds [`second`] writes the sums since the
@@ -68,6 +69,7 @@ static DELTA: [AtomicI64; SITES] = [const { AtomicI64::new(0) }; SITES];
 static OVER: [AtomicI64; SITES] = [const { AtomicI64::new(0) }; SITES];
 static PAIRED: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
 static CALLS: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
+static SKIPPED: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
 static LOCK: Mutex<()> = Mutex::new(());
 
 struct Adapter(IDXGIAdapter3);
@@ -98,10 +100,16 @@ pub(crate) fn counted(bytes: u64) {
     }
 }
 
-/// Whether `LARP_VRAM_TRACE` is set.
+/// Whether `LARP_VRAM_TRACE` is set, or `vram-trace.txt` lies next to the exe.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_VRAM_TRACE").is_some())
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_VRAM_TRACE").is_some()
+            || std::env::current_exe()
+                .ok()
+                .and_then(|p| Some(p.parent()?.join("vram-trace.txt")))
+                .is_some_and(|p| p.exists())
+    })
 }
 
 /// The host device's adapter, given once it is made (before any traced call
@@ -112,7 +120,7 @@ pub(crate) fn set_adapter(adapter: Option<&IDXGIAdapter3>) {
         if let Some(now) = usage() {
             let _ = BASE.set((Instant::now(), now));
         }
-        tracing::info!("video memory trace (LARP_VRAM_TRACE): on; traced creations run one at a time");
+        tracing::info!("video memory trace (LARP_VRAM_TRACE): on; one creation traced at a time, the others skipped, none waits");
     }
 }
 
@@ -139,7 +147,14 @@ pub(crate) fn scope(site: Site) -> Option<Scope> {
     }
     LAST.with(|l| l.set(None));
     ADAPTER.get()?;
-    let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = match LOCK.try_lock() {
+        Ok(lock) => lock,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            SKIPPED[site as usize].fetch_add(1, Relaxed);
+            return None;
+        }
+    };
     let start = usage()?;
     INSIDE.with(|i| i.set(true));
     Some(Scope { site: site as usize, start, _lock: lock })
@@ -177,7 +192,7 @@ pub(crate) fn second() {
     let parts: Vec<String> = sites
         .iter()
         .filter(|s| CALLS[s.0].load(Relaxed) > 0)
-        .map(|&(i, d)| format!("{} {:+.0} ({} calls)", NAMES[i], mb(d), CALLS[i].load(Relaxed)))
+        .map(|&(i, d)| format!("{} {:+.0} ({} calls, {} skipped)", NAMES[i], mb(d), CALLS[i].load(Relaxed), SKIPPED[i].load(Relaxed)))
         .collect();
     let whole = now as i64 - base as i64;
     let over: Vec<String> = (0..SITES)

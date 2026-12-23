@@ -283,6 +283,25 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     }
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider(&mut context);
+    {
+        // `ffxQueryDescUpscaleGetGPUMemoryUsage`: its header and a `FfxApiEffectMemoryUsage`
+        // (total and aliasable bytes).
+        #[repr(C)]
+        struct Query {
+            header: ffx::Header,
+            usage: *mut [u64; 2],
+        }
+        let mut usage = [0u64; 2];
+        let mut query = Query { header: ffx::Header::new(ffx::QUERY_UPSCALE_GPU_MEMORY), usage: &mut usage };
+        // SAFETY: a context the runtime made; it writes the usage.
+        let asked = unsafe { (api.query)(&mut context, &mut query.header) };
+        tracing::info!(
+            asked = asked == ffx::OK,
+            total_mb = usage[0] >> 20,
+            aliasable_mb = usage[1] >> 20,
+            "vram count: FSR upscaler memory"
+        );
+    }
     tracing::info!(
         flags = format_args!("{:#x}", title.flags),
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
