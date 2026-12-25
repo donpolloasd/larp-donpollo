@@ -12,6 +12,29 @@
 
 ---
 
+## Larp-Donpollo 1.3 is in development
+
+A first look. **There is no download yet and no release date**, and anything here can still change. The download below is still the current release.
+
+![The new launcher](docs/1.3/launcher.jpg)
+
+- **New launcher:** menu at the top, a quick preset on the start screen, every option explained, keyboard, mouse or gamepad, and favourite backgrounds.
+- **New F9 panel**, in a full and a short version.
+- **New F10 menu** that works with the mouse, and the game pauses while it is open.
+- **Isolate keyboard and mouse**, so only the gamepad plays.
+- **English and Spanish.**
+- **Performance and video memory on 8 GB cards:** work in testing.
+
+*The F9 and F10 images below are designs, not screenshots of the game. Their numbers are placeholders.*
+
+![F10 menu design](docs/1.3/f10-design.png)
+
+<img src="docs/1.3/f9-full-design.png" alt="F9 panel design, full version" width="360">
+
+![F9 panel design, short version](docs/1.3/f9-short-design.png)
+
+---
+
 ## Quick start
 
 1. **[⬇ Download the latest release](https://github.com/donpolloasd/larp-donpollo/releases/latest)** (`Larp-Donpollo-x.y.z.zip`).
